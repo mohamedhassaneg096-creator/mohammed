@@ -23,12 +23,19 @@ DEFAULT_GLOBAL_SETTINGS: Dict[str, Any] = {
         "check_on_startup": True,
     },
     "defaults": dict(DEFAULT_SETTINGS),
+    "ai_sfx": {
+        "api_key": "",
+        "model": "gemini-4-hydrogen",
+        "connected": False,
+        "last_tested_at": "",
+    },
 }
 
 _TOKEN_PATTERNS = [
     re.compile(r"ghp_[A-Za-z0-9_]{10,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{10,}"),
     re.compile(r"gho_[A-Za-z0-9_]{10,}"),
+    re.compile(r"AIza[0-9A-Za-z_\-]{10,}"),
     re.compile(r"(Authorization:\s*(?:Bearer|token)\s+)[^\s]+", re.IGNORECASE),
 ]
 
@@ -47,9 +54,12 @@ def load_global_settings(settings_file: Optional[Path] = None) -> Dict[str, Any]
     merged_source.update(raw.get("update_source") or {})
     merged_defaults = dict(DEFAULT_GLOBAL_SETTINGS["defaults"])
     merged_defaults.update(raw.get("defaults") or {})
+    merged_ai = dict(DEFAULT_GLOBAL_SETTINGS["ai_sfx"])
+    merged_ai.update(raw.get("ai_sfx") or {})
     return {
         "update_source": merged_source,
         "defaults": merged_defaults,
+        "ai_sfx": merged_ai,
     }
 
 
@@ -73,6 +83,18 @@ def save_global_settings(updates: Dict[str, Any], settings_file: Optional[Path] 
         d = dict(current["defaults"])
         d.update(updates["defaults"])
         current["defaults"] = d
+    if "ai_sfx" in updates and isinstance(updates["ai_sfx"], dict):
+        ai = dict(current["ai_sfx"])
+        for k, v in updates["ai_sfx"].items():
+            if k == "api_key":
+                if v == "__KEEP__":
+                    continue
+                ai["api_key"] = str(v or "").strip()
+            elif k == "connected":
+                ai["connected"] = bool(v)
+            else:
+                ai[k] = str(v or "").strip()
+        current["ai_sfx"] = ai
     _atomic_write_json(path, current)
     return current
 
@@ -87,26 +109,35 @@ def mask_token(token: str) -> str:
 
 
 def get_public_global_settings(settings_file: Optional[Path] = None) -> Dict[str, Any]:
-    """Return global settings safe for UI/API responses (token is masked, never exposed in plaintext)."""
+    """Return global settings safe for UI/API responses (tokens/API keys are masked, never exposed in plaintext)."""
     data = load_global_settings(settings_file)
     src = dict(data["update_source"])
     raw_tok = src.pop("token", "")
     src["has_token"] = bool(raw_tok)
     src["token_masked"] = mask_token(raw_tok)
+    ai = dict(data["ai_sfx"])
+    raw_ai_key = ai.pop("api_key", "")
+    ai["has_api_key"] = bool(raw_ai_key)
+    ai["api_key_masked"] = mask_token(raw_ai_key)
     return {
         "update_source": src,
         "defaults": data["defaults"],
+        "ai_sfx": ai,
     }
 
 
 def redact_secrets(text: str, extra_secrets: Optional[List[str]] = None, settings_file: Optional[Path] = None) -> str:
-    """Strip GitHub PATs / configured token from any log snippet or problem report."""
+    """Strip GitHub PATs / AI API keys / configured tokens from any log snippet or problem report."""
     out = str(text or "")
     secrets_to_scrub: List[str] = list(extra_secrets or [])
     try:
-        tok = load_global_settings(settings_file)["update_source"].get("token", "")
+        gs = load_global_settings(settings_file)
+        tok = gs["update_source"].get("token", "")
+        ai_tok = gs["ai_sfx"].get("api_key", "")
         if tok:
             secrets_to_scrub.append(tok)
+        if ai_tok:
+            secrets_to_scrub.append(ai_tok)
     except Exception:
         pass
 

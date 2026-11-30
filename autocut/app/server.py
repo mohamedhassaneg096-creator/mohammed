@@ -54,6 +54,23 @@ from .settings_store import (
     redact_secrets,
     save_global_settings,
 )
+from .sfx import (
+    DEFAULT_MAX_SFX_PCT,
+    HARD_MAX_SFX_PCT,
+    add_sfx_batch,
+    delete_sfx_item,
+    get_sfx_file_path,
+    list_sfx_library,
+    load_sfx_plan,
+    rename_sfx_item,
+    save_sfx_plan,
+)
+from .sfx_ai import (
+    FREE_LLM_MODELS,
+    plan_sfx_placements_ai,
+    suggest_sfx_names_ai,
+    test_ai_connection,
+)
 from .timeline import TimelineInvariantError, build_timeline
 from .transcribe import probe_media_duration
 from .transcript_import import (
@@ -243,12 +260,14 @@ def api_get_project(project_id: str) -> Dict[str, Any]:
 
     pdir = get_project_dir(project_id)
     has_output = (pdir / "output" / "final.mp4").exists()
+    sfx_plan = load_sfx_plan(project_id)
     return {
         "ok": True,
         "project": meta,
         "cuts": cuts,
         "timeline": timeline,
         "motions": motions,
+        "sfx_plan": sfx_plan,
         "transcript": transcript,
         "has_transcript": transcript is not None,
         "has_output": has_output,
@@ -1253,6 +1272,163 @@ def api_updates_ack_result() -> Dict[str, Any]:
     if res_file.exists():
         res_file.unlink(missing_ok=True)
     return {"ok": True}
+
+
+# ---------- Stage 5: Sound Effects (SFX) Library, AI Planner & Timeline Plan ----------
+
+@app.get("/api/sfx-library")
+def api_list_sfx_library(search: str = "", offset: int = 0, limit: int = 60) -> Dict[str, Any]:
+    data = list_sfx_library(search=search, offset=offset, limit=limit)
+    return {"ok": True, **data}
+
+
+@app.post("/api/sfx-library/upload")
+async def api_upload_sfx_batch(files: List[UploadFile] = File(...)) -> Dict[str, Any]:
+    if not files:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "يرجى اختيار ملف صوتي واحد على الأقل."})
+    payload: List[tuple] = []
+    for f in files:
+        raw = await f.read()
+        payload.append((f.filename or "sfx.wav", raw))
+    res = add_sfx_batch(payload)
+    return {"ok": True, **res}
+
+
+@app.patch("/api/sfx-library/{sfx_id}")
+async def api_rename_sfx(sfx_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    name = str(payload.get("name") or "").strip()
+    try:
+        item = rename_sfx_item(sfx_id, name)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+    if not item:
+        raise HTTPException(status_code=404, detail="المؤثر الصوتي غير موجود.")
+    return {"ok": True, "item": item}
+
+
+@app.delete("/api/sfx-library/{sfx_id}")
+def api_delete_sfx(sfx_id: str) -> Dict[str, Any]:
+    deleted = delete_sfx_item(sfx_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="المؤثر الصوتي غير موجود.")
+    return {"ok": True}
+
+
+@app.get("/api/sfx-library/{sfx_id}/audio")
+def api_get_sfx_audio(sfx_id: str):
+    fpath = get_sfx_file_path(sfx_id)
+    if not fpath or not fpath.exists():
+        raise HTTPException(status_code=404, detail="ملف المؤثر غير موجود.")
+    return FileResponse(fpath)
+
+
+@app.post("/api/sfx-library/suggest-names")
+async def api_suggest_sfx_names(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
+    saved_ai = load_global_settings().get("ai_sfx") or {}
+    raw_key = payload.get("api_key")
+    api_key = saved_ai.get("api_key", "") if (raw_key is None or raw_key == "__KEEP__") else str(raw_key).strip()
+    model = str(payload.get("model") or saved_ai.get("model") or "gemini-4-hydrogen").strip()
+
+    lib = list_sfx_library(search="", offset=0, limit=500)
+    target_ids = payload.get("ids")
+    items = lib["items"]
+    if isinstance(target_ids, list) and target_ids:
+        tset = {str(x) for x in target_ids}
+        items = [it for it in items if it.get("id") in tset]
+    try:
+        suggestions = suggest_sfx_names_ai(api_key=api_key, items=items, model=model)
+        return {"ok": True, "suggestions": suggestions}
+    except (ValueError, ConnectionError, RuntimeError) as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+@app.post("/api/sfx-ai/test-connection")
+async def api_test_sfx_ai_connection(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
+    saved_ai = load_global_settings().get("ai_sfx") or {}
+    raw_key = payload.get("api_key")
+    api_key = saved_ai.get("api_key", "") if (raw_key is None or raw_key == "__KEEP__") else str(raw_key).strip()
+    model = str(payload.get("model") or saved_ai.get("model") or "gemini-4-hydrogen").strip()
+    try:
+        res = test_ai_connection(api_key=api_key, model=model)
+        save_global_settings({
+            "ai_sfx": {
+                "api_key": api_key,
+                "model": res["model"],
+                "connected": True,
+                "last_tested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+        })
+        return {**res, "models": FREE_LLM_MODELS}
+    except (ValueError, ConnectionError, RuntimeError) as exc:
+        save_global_settings({"ai_sfx": {"connected": False}})
+        return JSONResponse(status_code=400, content={"ok": False, "connected": False, "error": str(exc)})
+
+
+@app.get("/api/projects/{project_id}/sfx-plan")
+def api_get_project_sfx_plan(project_id: str) -> Dict[str, Any]:
+    try:
+        load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+    plan = load_sfx_plan(project_id)
+    return {"ok": True, "sfx_plan": plan, "hard_max_sfx_pct": HARD_MAX_SFX_PCT}
+
+
+@app.put("/api/projects/{project_id}/sfx-plan")
+async def api_save_project_sfx_plan(project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        meta = load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+    audio_dur = float(meta.get("audio_duration") or 0.0)
+    plan = save_sfx_plan(project_id, payload, audio_duration=audio_dur)
+    return {"ok": True, "sfx_plan": plan}
+
+
+@app.post("/api/projects/{project_id}/sfx-ai-suggest")
+async def api_project_sfx_ai_suggest(project_id: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
+    try:
+        meta = load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+
+    cuts = load_cuts(project_id) or {}
+    segments = cuts.get("segments") or []
+    transcript = load_transcript(project_id)
+    audio_dur = float(meta.get("audio_duration") or 0.0)
+    if audio_dur <= 0 and segments:
+        audio_dur = max(float(s.get("end") or 0.0) for s in segments)
+
+    saved_ai = load_global_settings().get("ai_sfx") or {}
+    raw_key = payload.get("api_key")
+    api_key = saved_ai.get("api_key", "") if (raw_key is None or raw_key == "__KEEP__") else str(raw_key).strip()
+    model = str(payload.get("model") or saved_ai.get("model") or "gemini-4-hydrogen").strip()
+
+    curr_plan = load_sfx_plan(project_id)
+    req_max = payload.get("max_sfx_pct", curr_plan.get("max_sfx_pct", DEFAULT_MAX_SFX_PCT))
+    max_sfx_pct = min(HARD_MAX_SFX_PCT, max(5.0, float(req_max)))
+
+    lib = list_sfx_library(search="", offset=0, limit=500)
+    try:
+        result = plan_sfx_placements_ai(
+            api_key=api_key,
+            model=model,
+            segments=segments,
+            transcript=transcript,
+            library_items=lib["items"],
+            audio_duration=audio_dur,
+            max_sfx_pct=max_sfx_pct,
+        )
+        return {
+            "ok": True,
+            "placements": result.get("placements", []),
+            "ignored_warnings": result.get("ignored_warnings", []),
+        }
+    except (ValueError, ConnectionError, RuntimeError) as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 # PWA endpoints for offline installable localhost app

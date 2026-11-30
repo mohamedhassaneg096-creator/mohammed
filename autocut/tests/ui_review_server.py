@@ -40,6 +40,16 @@ from app.settings_store import (
     get_public_global_settings,
     save_global_settings,
 )
+from app.sfx import (
+    HARD_MAX_SFX_PCT,
+    add_sfx_batch,
+    delete_sfx_item,
+    get_sfx_file_path,
+    list_sfx_library,
+    load_sfx_plan,
+    rename_sfx_item,
+    save_sfx_plan,
+)
 from app.timeline import build_timeline
 from app.transcript_import import (
     TranscriptImportError,
@@ -52,6 +62,7 @@ from tests.make_sample import make_sine_audio, make_solid_scene_image, make_test
 WEB_DIR = ROOT_DIR / "web"
 SIMULATED_MISSING_FFMPEG = {"flag": False}
 SIMULATED_UPDATE_SETTINGS = {"file": None}
+SIMULATED_SFX_LIB = {"dir": None}
 
 
 def seed_demo_project(projects_root: Path) -> str:
@@ -135,6 +146,42 @@ def seed_demo_project(projects_root: Path) -> str:
         },
         projects_root=projects_root,
     )
+
+    if SIMULATED_SFX_LIB["dir"]:
+        lib_root = Path(SIMULATED_SFX_LIB["dir"])
+        sfx1 = make_sine_audio(pdir / "sfx1_tmp.wav", duration_s=1.1)
+        sfx2 = make_sine_audio(pdir / "sfx2_tmp.wav", duration_s=1.3)
+        added = add_sfx_batch(
+            [("رعد_وعاصفة.wav", sfx1.read_bytes()), ("موج_بحر_هادئ.wav", sfx2.read_bytes() + b"\x00\x01")],
+            library_root=lib_root,
+        )
+        sfx1.unlink(missing_ok=True)
+        sfx2.unlink(missing_ok=True)
+        if added["added"]:
+            save_sfx_plan(
+                pid,
+                {
+                    "master_sfx_pct": 25,
+                    "max_sfx_pct": 35,
+                    "ducking_enabled": True,
+                    "placements": [
+                        {
+                            "id": "pl_demo_1",
+                            "sfx_id": added["added"][0]["id"],
+                            "sfx_name": added["added"][0]["name"],
+                            "time_sec": 3.5,
+                            "duration": added["added"][0]["duration"],
+                            "volume_pct": 24,
+                            "after_word": "حدائق",
+                            "reason": "مؤثر مائي مناسب للمشهد",
+                        }
+                    ],
+                },
+                audio_duration=8.0,
+                projects_root=projects_root,
+                library_root=lib_root,
+            )
+
     return pid
 
 
@@ -241,6 +288,25 @@ def make_handler(projects_root: Path):
                 self._send_json(200, {"ok": True, "projects": list_projects(projects_root)})
                 return
 
+            if path == "/api/sfx-library":
+                from urllib.parse import parse_qs
+                qs = parse_qs(parsed.query)
+                s = (qs.get("search") or [""])[0]
+                off = int((qs.get("offset") or ["0"])[0])
+                lim = int((qs.get("limit") or ["40"])[0])
+                res = list_sfx_library(search=s, offset=off, limit=lim, library_root=SIMULATED_SFX_LIB["dir"])
+                self._send_json(200, {"ok": True, **res})
+                return
+
+            if path.startswith("/api/sfx-library/") and path.endswith("/audio"):
+                sid = path[len("/api/sfx-library/") : -len("/audio")].strip("/")
+                fpath = get_sfx_file_path(sid, library_root=SIMULATED_SFX_LIB["dir"])
+                if fpath and fpath.exists():
+                    self._send_file(fpath)
+                else:
+                    self.send_error(404)
+                return
+
             if path.startswith("/api/projects/"):
                 parts = path[len("/api/projects/"):].split("/")
                 pid = parts[0]
@@ -252,17 +318,22 @@ def make_handler(projects_root: Path):
                     scenes_map = (meta.get("scenes_scan") or {}).get("scenes") or {}
                     tl = build_timeline(cuts, scenes_map, fps=int(meta["settings"]["fps"]), overrides=meta.get("overrides") or {}) if cuts else None
                     has_out = (get_project_dir(pid, projects_root) / "output" / "final.mp4").exists()
+                    sfx_plan = load_sfx_plan(pid, projects_root=projects_root)
                     self._send_json(200, {
                         "ok": True,
                         "project": meta,
                         "cuts": cuts,
                         "timeline": tl,
                         "motions": motions,
+                        "sfx_plan": sfx_plan,
                         "transcript": transcript,
                         "audio_clips": meta.get("audio_clips") or [],
                         "has_transcript": transcript is not None,
                         "has_output": has_out,
                     })
+                    return
+                if len(parts) == 2 and parts[1] == "sfx-plan":
+                    self._send_json(200, {"ok": True, "sfx_plan": load_sfx_plan(pid, projects_root=projects_root), "hard_max_sfx_pct": HARD_MAX_SFX_PCT})
                     return
                 if parts[1] == "audio":
                     meta = load_project(pid, projects_root)
@@ -451,6 +522,33 @@ def make_handler(projects_root: Path):
                     self._send_json(200, {"ok": True, "cuts": cuts, "timeline": tl})
                     return
 
+                if len(parts) == 2 and parts[1] == "sfx-ai-suggest":
+                    lib = list_sfx_library(limit=50, library_root=SIMULATED_SFX_LIB["dir"])["items"]
+                    if not lib:
+                        self._send_json(400, {"ok": False, "error": "مكتبة المؤثرات فارغة."})
+                        return
+                    self._send_json(200, {
+                        "ok": True,
+                        "placements": [
+                            {
+                                "id": "pl_ai_demo",
+                                "sfx_id": lib[0]["id"],
+                                "sfx_name": lib[0]["name"],
+                                "time_sec": 3.4,
+                                "duration": lib[0]["duration"],
+                                "volume_pct": 22,
+                                "after_word": "حدائق",
+                                "reason": "مؤثر مائي مناسب للمشهد",
+                            }
+                        ],
+                        "ignored_warnings": ["تم تجاهل مؤثر غير موجود في المكتبة بأمان."],
+                    })
+                    return
+
+            if path == "/api/sfx-ai/test-connection":
+                self._send_json(200, {"ok": True, "connected": True, "model": body.get("model", "gemini-4-hydrogen"), "message": "تم التحقق من المفتاح والاتصال بنجاح دون استهلاك رصيد التوليد ✓"})
+                return
+
         def do_PUT(self):
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
@@ -467,6 +565,11 @@ def make_handler(projects_root: Path):
                     save_motions(pid, body, projects_root=projects_root)
                     self._send_json(200, {"ok": True, "motions": body})
                     return
+                if len(parts) == 2 and parts[1] == "sfx-plan":
+                    meta = load_project(pid, projects_root)
+                    plan = save_sfx_plan(pid, body, audio_duration=float(meta.get("audio_duration") or 8.0), projects_root=projects_root)
+                    self._send_json(200, {"ok": True, "sfx_plan": plan})
+                    return
                 if len(parts) == 2 and parts[1] == "cuts":
                     save_cuts(pid, body["cuts"], projects_root=projects_root)
                     meta = load_project(pid, projects_root)
@@ -478,6 +581,11 @@ def make_handler(projects_root: Path):
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
             body = self._read_json_body()
+            if path.startswith("/api/sfx-library/"):
+                sid = path[len("/api/sfx-library/"):].strip("/")
+                item = rename_sfx_item(sid, body.get("name", ""), library_root=SIMULATED_SFX_LIB["dir"])
+                self._send_json(200, {"ok": True, "item": item})
+                return
             if path.startswith("/api/projects/"):
                 pid = path[len("/api/projects/"):].split("/")[0]
                 meta = save_project(pid, body, projects_root=projects_root)
@@ -487,6 +595,11 @@ def make_handler(projects_root: Path):
         def do_DELETE(self):
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
+            if path.startswith("/api/sfx-library/"):
+                sid = path[len("/api/sfx-library/"):].strip("/")
+                delete_sfx_item(sid, library_root=SIMULATED_SFX_LIB["dir"])
+                self._send_json(200, {"ok": True})
+                return
             if path.startswith("/api/projects/"):
                 pid = path[len("/api/projects/"):].split("/")[0]
                 delete_project(pid, projects_root=projects_root)
@@ -500,6 +613,9 @@ if __name__ == "__main__":
     tmp_dir = Path(tempfile.mkdtemp(prefix="autocut_ui_"))
     projects_root = tmp_dir / "projects"
     projects_root.mkdir(parents=True, exist_ok=True)
+    sfx_lib_dir = tmp_dir / "sfx_library"
+    sfx_lib_dir.mkdir(parents=True, exist_ok=True)
+    SIMULATED_SFX_LIB["dir"] = sfx_lib_dir
     sfile = tmp_dir / "settings.json"
     save_global_settings(
         {"update_source": {"repo": "demo/autocut", "branch": "main", "subfolder": "auto", "token": "github_pat_demo1234567890", "check_on_startup": True}},

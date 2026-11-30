@@ -28,10 +28,12 @@ import {
   Zap,
 } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
+import { SfxStage } from './components/SfxStage';
 import { decodeAudioFileToBuffer, encodeAudioBufferSliceToWav } from './utils/audioSlice';
 import { loadWorkspaceIDB, saveWorkspaceIDB } from './utils/idbStorage';
+import { defaultSfxPlan, SfxPlan } from './utils/sfxStore';
 
-type Stage = 'inputs' | 'cuts' | 'scenes' | 'motion' | 'export';
+type Stage = 'inputs' | 'cuts' | 'scenes' | 'motion' | 'sfx' | 'export';
 type MotionType = 'zoom_in' | 'zoom_out' | 'left' | 'right' | 'snap_zoom';
 type ThemePreset = 'blue_night' | 'calm_forest' | 'daylight';
 type ResourceMode = 'light' | 'medium' | 'fast';
@@ -206,8 +208,9 @@ export default function App() {
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Stage 2 per-scene render status
+  // Stage 2 per-scene render status & Stage 5 SFX plan
   const [renderedScenes, setRenderedScenes] = useState<Record<number, boolean>>({});
+  const [sfxPlan, setSfxPlan] = useState<SfxPlan>(() => defaultSfxPlan());
 
   // Two-stage chunked job state (with Pause / Resume & ETA)
   const [jobActive, setJobActive] = useState(false);
@@ -250,6 +253,7 @@ export default function App() {
       motionDuration?: number;
       globalStrength?: number;
       renderedScenes?: Record<number, boolean>;
+      sfxPlan?: SfxPlan;
     }>().then((saved) => {
       if (!active) return;
       if (saved) {
@@ -265,6 +269,7 @@ export default function App() {
         if (typeof saved.motionDuration === 'number') setMotionDuration(saved.motionDuration);
         if (typeof saved.globalStrength === 'number') setGlobalStrength(saved.globalStrength);
         if (saved.renderedScenes) setRenderedScenes(saved.renderedScenes);
+        if (saved.sfxPlan) setSfxPlan(saved.sfxPlan);
       }
       idbHydratedRef.current = true;
     });
@@ -288,10 +293,11 @@ export default function App() {
         motionDuration,
         globalStrength,
         renderedScenes,
+        sfxPlan,
       }).then(() => setSavedLabel('تم الحفظ محلياً ✓'));
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [theme, projectName, rawText, segments, assignments, resourceMode, motionDuration, globalStrength, renderedScenes]);
+  }, [theme, projectName, rawText, segments, assignments, resourceMode, motionDuration, globalStrength, renderedScenes, sfxPlan]);
 
   // Smoothly center the selected scene in the bottom timeline strip (free-order navigation)
   useEffect(() => {
@@ -647,7 +653,8 @@ export default function App() {
     { id: 'cuts', num: 2, label: 'التفريغ وقص الصوت' },
     { id: 'scenes', num: 3, label: 'المشاهد' },
     { id: 'motion', num: 4, label: 'الحركات' },
-    { id: 'export', num: 5, label: 'التصدير' },
+    { id: 'sfx', num: 5, label: 'المؤثرات الصوتية' },
+    { id: 'export', num: 6, label: 'التصدير' },
   ];
 
   const slicedCount = Object.keys(slicedClips).length;
@@ -1382,12 +1389,12 @@ export default function App() {
               <button
                 onClick={() => {
                   stopLivePreview();
-                  setStage('export');
+                  setStage('sfx');
                 }}
                 className="px-6 py-2.5 rounded-xl font-semibold cursor-pointer"
                 style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
               >
-                تنفيذ المرحلة 2 والتصدير
+                متابعة إلى المؤثرات الصوتية ←
               </button>
             </div>
 
@@ -1612,23 +1619,38 @@ export default function App() {
           </div>
         )}
 
-        {/* Stage 5: Two-Stage Export Report & Independent Per-Scene Render */}
+        {/* Stage 5: Sound Effects (المؤثرات الصوتية) */}
+        {stage === 'sfx' && (
+          <SfxStage
+            segments={segments}
+            assignments={assignments}
+            globalStrength={globalStrength}
+            audioDuration={audioDuration}
+            audioBuffer={audioBuffer}
+            sfxPlan={sfxPlan}
+            setSfxPlan={setSfxPlan}
+            onBackMotion={() => setStage('motion')}
+            onProceedExport={() => setStage('export')}
+          />
+        )}
+
+        {/* Stage 6: Two-Stage Export Report & Independent Per-Scene Render */}
         {stage === 'export' && (
           <div className="space-y-5">
             <div className="flex items-center justify-between gap-4 flex-wrap">
               <div>
-                <h1 className="text-2xl font-bold">5. التصدير على مرحلتين والتقرير النهائي</h1>
+                <h1 className="text-2xl font-bold">6. التصدير على مرحلتين والتقرير النهائي</h1>
                 <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
-                  المرحلة 1 (قص الصوت) مستقلة تماماً عن المرحلة 2 (تجهيز كل مشهد على حدة) بوضع هادئ للملفات الطويلة.
+                  المرحلة 1 (قص الصوت) مستقلة تماماً عن المرحلة 2 (تجهيز كل مشهد على حدة) مع دمج {sfxPlan.placements.length} مؤثر صوتي بأمان.
                 </p>
               </div>
               <div className="flex items-center gap-2 flex-wrap">
                 <button
-                  onClick={() => setStage('motion')}
+                  onClick={() => setStage('sfx')}
                   className="px-4 py-2 rounded-xl border text-sm cursor-pointer"
                   style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                 >
-                  تعديل الحركات
+                  تعديل المؤثرات الصوتية
                 </button>
                 <button
                   disabled={jobActive}

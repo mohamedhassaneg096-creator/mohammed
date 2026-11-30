@@ -1900,3 +1900,370 @@ input[type="range"]::-webkit-slider-thumb {
   color: var(--on-accent);
 }
 
+/* Stage 5: Sound Effects (SFX) CapCut Multi-Track Timeline + Preview + Library + AI */
+.sfx-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.sfx-top-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 16px;
+  align-items: stretch;
+}
+
+@media (max-width: 1020px) {
+  .sfx-top-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.sfx-preview-box {
+  background: #08090C;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sfx-preview-box.is-fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  border-radius: 0;
+  padding: 20px;
+  background: #05070B;
+}
+
+.sfx-preview-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 46vh;
+  background: #000;
+  border-radius: 8px;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sfx-preview-box.is-fullscreen .sfx-preview-stage {
+  flex: 1;
+  max-height: calc(100vh - 150px);
+}
+
+.sfx-preview-stage img,
+.sfx-preview-stage video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  will-change: transform;
+  transform-origin: center center;
+}
+
+.sfx-preview-caption {
+  position: absolute;
+  bottom: 12px;
+  left: 16px;
+  right: 16px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(8, 10, 15, 0.78);
+  color: #fff;
+  font-size: 13px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.sfx-preview-hud {
+  position: absolute;
+  top: 10px;
+  inset-inline-start: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sfx-preview-badge {
+  background: rgba(15, 18, 24, 0.86);
+  color: #fff;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sfx-preview-badge.sfx-active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.sfx-transport-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  color: #E8EDF3;
+}
+
+.sfx-controls-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sfx-slider-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.sfx-slider-row input[type="range"] {
+  flex: 1;
+}
+
+/* CapCut 3-Track Timeline */
+.sfx-timeline-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sfx-timeline-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  padding: 10px;
+  direction: ltr;
+}
+
+.sfx-tracks-canvas {
+  position: relative;
+  min-width: 720px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  user-select: none;
+}
+
+.sfx-ruler {
+  position: relative;
+  height: 22px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.sfx-ruler-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--border-strong);
+  padding-left: 4px;
+}
+
+.sfx-track-row {
+  position: relative;
+  height: 44px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.sfx-track-label {
+  position: sticky;
+  left: 0;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 8px;
+  background: rgba(15, 18, 24, 0.72);
+  color: #E8EDF3;
+  font-size: 11px;
+  font-weight: 700;
+  border-right: 1px solid var(--border);
+  pointer-events: none;
+}
+
+.sfx-track-scene-block,
+.sfx-track-audio-block {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.sfx-track-scene-block {
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+}
+
+.sfx-track-audio-block {
+  background: var(--success-soft);
+  border: 1px solid var(--success);
+  color: var(--success-text);
+}
+
+.sfx-placed-block {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  min-width: 34px;
+  border-radius: 6px;
+  padding: 2px 7px;
+  background: var(--accent-soft);
+  border: 1.5px solid var(--accent);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: grab;
+  overflow: hidden;
+  white-space: nowrap;
+  z-index: 3;
+}
+
+.sfx-placed-block.selected {
+  border-color: #4C8DFF;
+  box-shadow: 0 0 0 2px rgba(76, 141, 255, 0.35);
+}
+
+.sfx-placed-block:active {
+  cursor: grabbing;
+}
+
+.sfx-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #4C8DFF;
+  z-index: 8;
+  pointer-events: none;
+}
+
+.sfx-playhead::before {
+  content: "";
+  position: absolute;
+  top: -2px;
+  left: -5px;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: #4C8DFF;
+  border: 2px solid #fff;
+}
+
+.sfx-selected-inspector {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* Bottom Split: SFX Library + AI Settings & Auto-Place */
+.sfx-bottom-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 0.95fr;
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 1020px) {
+  .sfx-bottom-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.sfx-library-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-inline-end: 4px;
+}
+
+.sfx-lib-row {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sfx-lib-name-input {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 4px 8px;
+  min-width: 140px;
+  flex: 1;
+}
+
+.sfx-ai-status-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+.sfx-ai-status-dot.online {
+  background: var(--success);
+}
+
+.sfx-ai-status-dot.offline {
+  background: var(--danger);
+}
+
+

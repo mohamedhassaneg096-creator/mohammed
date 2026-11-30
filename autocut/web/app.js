@@ -24,7 +24,7 @@
   };
 
   const state = {
-    view: "home", // home | inputs | cuts | scenes | motion | export | review
+    view: "home", // home | inputs | cuts | scenes | motion | sfx | export | review
     theme: "blue_night",
     health: null,
     projects: [],
@@ -33,6 +33,21 @@
     cuts: null,
     timeline: null,
     motions: { global_strength: 15, assignments: {} },
+    sfxPlan: { master_sfx_pct: 25, max_sfx_pct: 35, ducking_enabled: true, placements: [] },
+    sfxLibrary: [],
+    sfxLibTotal: 0,
+    sfxLibMatched: 0,
+    sfxLibSearch: "",
+    sfxLibPage: 0,
+    sfxSelectedPlacementId: null,
+    sfxPreviewPlaying: false,
+    sfxPreviewTime: 0,
+    sfxFullscreen: false,
+    sfxAiLoading: false,
+    sfxAiTestResult: null,
+    sfxAiWarnings: [],
+    sfxAuditionId: null,
+    sfxAuditionAudio: null,
     parsedPreview: { segments: [], warnings: [] },
     companions: null,
     transcriptImportError: null,
@@ -424,7 +439,7 @@
     revBtn.classList.toggle("hidden", !hasOutput);
     revArrow.classList.toggle("hidden", !hasOutput);
 
-    const order = ["inputs", "cuts", "scenes", "motion", "export", "review"];
+    const order = ["inputs", "cuts", "scenes", "motion", "sfx", "export", "review"];
     const currIdx = order.indexOf(state.view);
     stepper.querySelectorAll(".step-btn").forEach((btn) => {
       const st = btn.dataset.stage;
@@ -435,6 +450,10 @@
   }
 
   async function navigate(view) {
+    if (state.view === "sfx" && view !== "sfx") {
+      stopSfxPreview();
+      state.sfxFullscreen = false;
+    }
     state.view = view;
     state.previewVideoUrl = null;
     updateChrome();
@@ -455,17 +474,32 @@
     render();
   }
 
+  function defaultSfxPlan() {
+    return { master_sfx_pct: 25, max_sfx_pct: 35, ducking_enabled: true, placements: [] };
+  }
+
   async function openProject(pid) {
+    stopSfxPreview();
     const data = await api(`/api/projects/${pid}`);
     state.project = data.project;
     state.transcript = data.transcript || null;
     state.cuts = data.cuts;
     state.timeline = data.timeline;
     state.motions = data.motions || { global_strength: 15, assignments: {} };
+    state.sfxPlan = data.sfx_plan || defaultSfxPlan();
+    state.sfxSelectedPlacementId = null;
+    state.sfxPreviewTime = 0;
+    state.sfxFullscreen = false;
+    state.sfxAiWarnings = [];
     state.hasOutput = Boolean(data.has_output);
     state.transcriptImportError = null;
     state.inputsMissingList = null;
     state.companions = null;
+    try {
+      state.globalSettings = await api("/api/settings/global");
+    } catch {
+      // ignore non-blocking settings fetch
+    }
 
     if (state.project.settings?.theme) {
       applyTheme(state.project.settings.theme, false);
@@ -2081,9 +2115,12 @@
           <div class="empty-icon">✨</div>
           <h3>لا توجد صور لتطبيق الحركات عليها</h3>
           <p style="color:var(--text-2);margin-bottom:18px">المشاهد الحالية عبارة عن مقاطع فيديو فقط (أو لم يتم تركيب المشاهد بعد). يمكنك التصدير مباشرة.</p>
-          <button class="btn btn-primary btn-lg" id="btn-motion-skip-export">تنفيذ والتصدير</button>
+          <button class="btn btn-primary btn-lg" id="btn-motion-skip-export">متابعة إلى المؤثرات الصوتية ←</button>
         </div>`;
-      document.getElementById("btn-motion-skip-export").onclick = triggerExport;
+      document.getElementById("btn-motion-skip-export").onclick = async () => {
+        await saveMotionsNow();
+        await navigate("sfx");
+      };
       return;
     }
 
@@ -2122,7 +2159,7 @@
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
           ${hasNextTab ? `<button class="btn" id="btn-next-motion-tab">التالي: ${MOTION_TABS[currTabIdx + 1].label} ←</button>` : ""}
-          <button class="btn btn-primary btn-lg" id="btn-motion-export">تنفيذ الحركات والتصدير</button>
+          <button class="btn btn-primary btn-lg" id="btn-motion-export">متابعة إلى المؤثرات الصوتية ←</button>
         </div>
       </div>
 
@@ -2254,7 +2291,10 @@
       };
     }
 
-    document.getElementById("btn-motion-export").onclick = triggerExport;
+    document.getElementById("btn-motion-export").onclick = async () => {
+      await saveMotionsNow();
+      await navigate("sfx");
+    };
 
     const gSlider = document.getElementById("global-strength-slider");
     gSlider.oninput = () => {
@@ -2530,7 +2570,937 @@
     }
   });
 
-  // ---------- Screen 5: Export & Report ----------
+  // ---------- Screen 5: Sound Effects (SFX) Stage ----------
+  const SFX_HARD_MAX_PCT = 45;
+  const SFX_PAGE_SIZE = 40;
+  let _sfxRuntime = {
+    rafId: null,
+    ctx: null,
+    narrAudio: null,
+    sfxSources: [],
+    bufferCache: {},
+    lastStartWall: 0,
+    lastStartTimelineSec: 0,
+  };
+
+  function getTimelineDurationSec() {
+    const tl = state.timeline;
+    if (tl?.items?.length) {
+      const last = tl.items[tl.items.length - 1];
+      return Math.max(1, Number(last.end || tl.audio_duration || 10));
+    }
+    const segs = state.cuts?.segments || [];
+    if (segs.length) return Math.max(1, Number(segs[segs.length - 1].end || 10));
+    return Math.max(1, Number(state.project?.audio_duration || 10));
+  }
+
+  function stopSfxPreview() {
+    state.sfxPreviewPlaying = false;
+    if (_sfxRuntime.rafId) {
+      cancelAnimationFrame(_sfxRuntime.rafId);
+      _sfxRuntime.rafId = null;
+    }
+    if (_sfxRuntime.narrAudio) {
+      try {
+        _sfxRuntime.narrAudio.pause();
+      } catch {
+        // ignore
+      }
+    }
+    _sfxRuntime.sfxSources.forEach((src) => {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+    });
+    _sfxRuntime.sfxSources = [];
+  }
+
+  async function saveSfxPlanNow() {
+    if (!state.project) return;
+    const plan = state.sfxPlan || defaultSfxPlan();
+    plan.max_sfx_pct = Math.min(SFX_HARD_MAX_PCT, Math.max(5, Number(plan.max_sfx_pct ?? 35)));
+    plan.master_sfx_pct = Math.min(100, Math.max(0, Number(plan.master_sfx_pct ?? 25)));
+    plan.placements = (plan.placements || []).map((pl) => ({
+      ...pl,
+      volume_pct: Math.min(plan.max_sfx_pct, Math.max(1, Number(pl.volume_pct ?? 25))),
+    }));
+    try {
+      const res = await apiJson(`/api/projects/${state.project.id}/sfx-plan`, "PUT", plan);
+      if (res.sfx_plan) state.sfxPlan = res.sfx_plan;
+      markSaved();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function loadSfxLibraryPage(page = state.sfxLibPage, search = state.sfxLibSearch) {
+    try {
+      const offset = Math.max(0, page) * SFX_PAGE_SIZE;
+      const data = await api(`/api/sfx-library?search=${encodeURIComponent(search || "")}&offset=${offset}&limit=${SFX_PAGE_SIZE}`);
+      state.sfxLibrary = data.items || [];
+      state.sfxLibTotal = Number(data.total || 0);
+      state.sfxLibMatched = Number(data.matched || 0);
+      state.sfxLibPage = page;
+      state.sfxLibSearch = search || "";
+    } catch {
+      state.sfxLibrary = [];
+    }
+  }
+
+  function computeMotionCssForSceneAtTime(segId, localTimeSec, segDurSec) {
+    const cfg = (state.motions?.assignments || {})[String(segId)];
+    if (!cfg || !cfg.type) return { transform: "scale(1)", origin: "50% 50%" };
+    const p = segDurSec > 0 ? Math.max(0, Math.min(1, localTimeSec / segDurSec)) : 0;
+    const fx = Math.max(0, Math.min(1, Number(cfg.x ?? 0.5)));
+    const fy = Math.max(0, Math.min(1, Number(cfg.y ?? 0.5)));
+    const strengthPct = Math.max(5, Math.min(45, Number(cfg.strength ?? state.motions.global_strength ?? 15)));
+    const maxScale = cfg.type === "snap_zoom"
+      ? 1 + Math.min(0.85, (strengthPct / 100) * 2.2)
+      : 1 + Math.min(0.6, (strengthPct / 100) * 1.6);
+    const smoothstep = (t) => t * t * (3 - 2 * t);
+    const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
+    const eased = cfg.ease === false ? p : smoothstep(p);
+    let s = 1;
+    let tx = 0;
+    if (cfg.type === "snap_zoom") {
+      const snapRatio = Math.min(0.4, 0.55 / Math.max(0.5, segDurSec));
+      const e = p <= snapRatio
+        ? 0.92 * easeOutCubic(p / snapRatio)
+        : 0.92 + 0.08 * smoothstep((p - snapRatio) / Math.max(0.01, 1 - snapRatio));
+      s = 1 + (maxScale - 1) * e;
+    } else if (cfg.type === "zoom_in") {
+      s = 1 + (maxScale - 1) * eased;
+    } else if (cfg.type === "zoom_out") {
+      s = maxScale - (maxScale - 1) * eased;
+    } else if (cfg.type === "left") {
+      s = 1.18;
+      tx = (0.5 - eased) * 10;
+    } else {
+      s = 1.18;
+      tx = (-0.5 + eased) * 10;
+    }
+    return {
+      transform: `translate3d(${tx.toFixed(2)}%, 0, 0) scale(${s.toFixed(4)})`,
+      origin: `${(fx * 100).toFixed(1)}% ${(fy * 100).toFixed(1)}%`,
+    };
+  }
+
+  function updateSfxPreviewFrame(tSec) {
+    const p = state.project;
+    if (!p) return;
+    const totalDur = getTimelineDurationSec();
+    const clampedT = Math.max(0, Math.min(totalDur, tSec));
+    state.sfxPreviewTime = clampedT;
+
+    const timeEl = document.getElementById("sfx-preview-time");
+    if (timeEl) timeEl.textContent = `${fmtTime(clampedT)} / ${fmtTime(totalDur)}`;
+
+    const playhead = document.getElementById("sfx-playhead");
+    if (playhead && totalDur > 0) {
+      playhead.style.left = `${((clampedT / totalDur) * 100).toFixed(3)}%`;
+    }
+
+    const items = state.timeline?.items || [];
+    const segs = state.cuts?.segments || [];
+    const activeItem = items.find((it) => clampedT >= Number(it.start) && clampedT <= Number(it.end)) || items[items.length - 1];
+    const activeSeg = segs.find((s) => clampedT >= Number(s.start) && clampedT <= Number(s.end)) || segs[segs.length - 1];
+
+    const capEl = document.getElementById("sfx-preview-caption");
+    if (capEl) capEl.textContent = activeSeg?.text || "";
+
+    const sceneHud = document.getElementById("sfx-scene-hud");
+    if (sceneHud && activeItem) sceneHud.textContent = `مشهد #${activeItem.segment_id}`;
+
+    const activeSfxNames = (state.sfxPlan?.placements || []).filter((pl) => {
+      const start = Number(pl.time_sec || 0);
+      const end = start + Math.max(0.5, Number(pl.duration || 1.5));
+      return clampedT >= start && clampedT <= end;
+    }).map((pl) => pl.sfx_name);
+    const sfxHud = document.getElementById("sfx-active-hud");
+    if (sfxHud) {
+      if (activeSfxNames.length) {
+        sfxHud.textContent = `🔊 ${activeSfxNames.join(" + ")}`;
+        sfxHud.classList.remove("hidden");
+      } else {
+        sfxHud.classList.add("hidden");
+      }
+    }
+
+    const imgEl = document.getElementById("sfx-preview-img");
+    if (imgEl && activeItem) {
+      const targetSrc = `/api/projects/${p.id}/scene-file/${activeItem.segment_id}`;
+      if (imgEl.dataset.segId !== String(activeItem.segment_id)) {
+        imgEl.dataset.segId = String(activeItem.segment_id);
+        if (activeItem.scene_type === "image") {
+          imgEl.src = targetSrc;
+        } else if (activeItem.thumbnail_url) {
+          imgEl.src = activeItem.thumbnail_url;
+        }
+      }
+      if (activeItem.scene_type === "image") {
+        const localT = Math.max(0, clampedT - Number(activeItem.start || 0));
+        const css = computeMotionCssForSceneAtTime(activeItem.segment_id, localT, Number(activeItem.duration || 3.5));
+        imgEl.style.transformOrigin = css.origin;
+        imgEl.style.transform = css.transform;
+      } else {
+        imgEl.style.transform = "scale(1)";
+      }
+    }
+  }
+
+  async function decodeSfxBufferCached(ctx, sfxId) {
+    if (_sfxRuntime.bufferCache[sfxId]) return _sfxRuntime.bufferCache[sfxId];
+    const resp = await fetch(`/api/sfx-library/${encodeURIComponent(sfxId)}/audio`);
+    if (!resp.ok) return null;
+    const arr = await resp.arrayBuffer();
+    const decoded = await ctx.decodeAudioData(arr);
+    _sfxRuntime.bufferCache[sfxId] = decoded;
+    return decoded;
+  }
+
+  async function startSfxPreview() {
+    if (!state.project) return;
+    stopSfxPreview();
+    const totalDur = getTimelineDurationSec();
+    const startSec = state.sfxPreviewTime >= totalDur - 0.1 ? 0 : state.sfxPreviewTime;
+    state.sfxPreviewTime = startSec;
+    state.sfxPreviewPlaying = true;
+
+    const btn = document.getElementById("btn-sfx-play-toggle");
+    if (btn) btn.textContent = "⏸ إيقاف مؤقت";
+
+    const narr = document.getElementById("sfx-hidden-narr-audio");
+    _sfxRuntime.narrAudio = narr;
+    if (narr && state.project.audio_path) {
+      try {
+        narr.currentTime = startSec;
+        await narr.play();
+      } catch {
+        // continue timeline playback even if narration audio missing in sandbox
+      }
+    }
+
+    const plan = state.sfxPlan || defaultSfxPlan();
+    const hardCapPct = Math.min(SFX_HARD_MAX_PCT, Math.max(5, Number(plan.max_sfx_pct ?? 35)));
+    const masterRatio = Math.max(0, Math.min(1, Number(plan.master_sfx_pct ?? 25) / 100));
+    const duckRatio = plan.ducking_enabled !== false ? 0.55 : 1.0;
+
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) {
+      if (!_sfxRuntime.ctx) _sfxRuntime.ctx = new Ctx();
+      const ctx = _sfxRuntime.ctx;
+      if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+
+      const nowCtx = ctx.currentTime;
+      const placements = (plan.placements || []).filter((pl) => {
+        const endT = Number(pl.time_sec || 0) + Number(pl.duration || 1.5);
+        return endT > startSec;
+      });
+      const segs = state.cuts?.segments || [];
+
+      for (const pl of placements) {
+        try {
+          const buf = await decodeSfxBufferCached(ctx, pl.sfx_id);
+          if (!buf || !state.sfxPreviewPlaying) continue;
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          const gainNode = ctx.createGain();
+          const clipCap = Math.min(hardCapPct, Math.max(1, Number(pl.volume_pct ?? 25)));
+          const effLinear = Math.min(hardCapPct / 100, (clipCap / 100) * (masterRatio / 0.25));
+          const isNarrActive = segs.some((s) => Number(pl.time_sec) >= Number(s.start) && Number(pl.time_sec) <= Number(s.end));
+          gainNode.gain.value = Math.max(0.02, Math.min(0.45, effLinear * (isNarrActive ? duckRatio : 1.0)));
+
+          src.connect(gainNode);
+          gainNode.connect(ctx.destination);
+
+          const offsetIntoClip = Math.max(0, startSec - Number(pl.time_sec || 0));
+          const delaySec = Math.max(0, Number(pl.time_sec || 0) - startSec);
+          src.start(nowCtx + delaySec, offsetIntoClip);
+          _sfxRuntime.sfxSources.push(src);
+        } catch {
+          // skip unreadable clip safely
+        }
+      }
+    }
+
+    _sfxRuntime.lastStartWall = performance.now();
+    _sfxRuntime.lastStartTimelineSec = startSec;
+
+    const tick = (now) => {
+      if (!state.sfxPreviewPlaying) return;
+      const elapsed = (now - _sfxRuntime.lastStartWall) / 1000;
+      const curT = _sfxRuntime.narrAudio && !_sfxRuntime.narrAudio.paused && Number.isFinite(_sfxRuntime.narrAudio.currentTime)
+        ? _sfxRuntime.narrAudio.currentTime
+        : _sfxRuntime.lastStartTimelineSec + elapsed;
+      if (curT >= totalDur) {
+        updateSfxPreviewFrame(totalDur);
+        stopSfxPreview();
+        const b = document.getElementById("btn-sfx-play-toggle");
+        if (b) b.textContent = "▶ تشغيل المعاينة";
+        return;
+      }
+      updateSfxPreviewFrame(curT);
+      _sfxRuntime.rafId = requestAnimationFrame(tick);
+    };
+    _sfxRuntime.rafId = requestAnimationFrame(tick);
+  }
+
+  async function renderSfx(outlet) {
+    const p = state.project;
+    if (!state.sfxLibrary.length && state.sfxLibTotal === 0) {
+      await loadSfxLibraryPage(0, state.sfxLibSearch);
+    }
+
+    const plan = state.sfxPlan || defaultSfxPlan();
+    const maxCapPct = Math.min(SFX_HARD_MAX_PCT, Math.max(5, Number(plan.max_sfx_pct ?? 35)));
+    const masterPct = Math.max(0, Math.min(100, Number(plan.master_sfx_pct ?? 25)));
+    const ducking = plan.ducking_enabled !== false;
+    const placements = Array.isArray(plan.placements) ? plan.placements : [];
+    const totalDur = getTimelineDurationSec();
+    const tlItems = state.timeline?.items || [];
+    const segs = state.cuts?.segments || [];
+    const selectedPl = placements.find((pl) => pl.id === state.sfxSelectedPlacementId) || null;
+
+    const aiCfg = state.globalSettings?.ai_sfx || {};
+    const aiModels = [
+      { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen (مجاني — متوازن)" },
+      { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite (مجاني — سريع)" },
+    ];
+    const selectedModel = aiCfg.model || "gemini-4-hydrogen";
+    const apiKeyPlaceholder = aiCfg.has_api_key ? "__KEEP__" : "";
+    const aiConnected = Boolean(state.sfxAiTestResult?.connected ?? aiCfg.connected);
+
+    const canvasPxWidth = Math.max(760, Math.round(totalDur * 46));
+    const tickStep = totalDur <= 25 ? 2 : totalDur <= 90 ? 5 : 15;
+    const ticks = [];
+    for (let t = 0; t <= totalDur; t += tickStep) ticks.push(t);
+
+    const totalPages = Math.max(1, Math.ceil((state.sfxLibMatched || 0) / SFX_PAGE_SIZE));
+
+    outlet.innerHTML = `
+      <div class="sfx-workspace">
+        <div class="section-header">
+          <div>
+            <h1 class="section-title">5. استوديو المؤثرات الصوتية (<span class="tabular">${placements.length}</span> مؤثر على الخط الزمني)</h1>
+            <p class="section-subtitle">عايِن الفيديو مع صوت الراوي والمؤثرات قبل الرندر، وعدّل يدوياً على التايم لاين أو وزّع المؤثرات بالذكاء الاصطناعي بأمان دون تغطية صوت المتكلم.</p>
+          </div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
+            <button class="btn" id="btn-sfx-back-motion">→ تعديل الحركات</button>
+            <button class="btn btn-primary btn-lg" id="btn-sfx-go-export">المتابعة إلى الرندر والتصدير ←</button>
+          </div>
+        </div>
+
+        <audio id="sfx-hidden-narr-audio" src="/api/projects/${esc(p.id)}/audio" preload="metadata" class="hidden"></audio>
+
+        <!-- Top Grid: Synchronized Live Preview + Audio Mixing Safety Controls -->
+        <div class="sfx-top-grid">
+          <div class="sfx-preview-box ${state.sfxFullscreen ? "is-fullscreen" : ""}" id="sfx-preview-box">
+            <div class="sfx-preview-stage" id="sfx-preview-stage">
+              <img id="sfx-preview-img" src="${tlItems[0] ? `/api/projects/${esc(p.id)}/scene-file/${tlItems[0].segment_id}` : ""}" alt="معاينة" />
+              <div class="sfx-preview-hud">
+                <span class="sfx-preview-badge tabular" id="sfx-scene-hud">${tlItems[0] ? `مشهد #${tlItems[0].segment_id}` : "معاينة"}</span>
+                <span class="sfx-preview-badge sfx-active hidden" id="sfx-active-hud"></span>
+              </div>
+              <div class="sfx-preview-caption" id="sfx-preview-caption">${esc(segs[0]?.text || "")}</div>
+            </div>
+
+            <div class="sfx-transport-bar">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <button class="btn btn-sm btn-primary" id="btn-sfx-play-toggle">${state.sfxPreviewPlaying ? "⏸ إيقاف مؤقت" : "▶ تشغيل المعاينة"}</button>
+                <button class="btn btn-sm" id="btn-sfx-stop">⏹ من البداية</button>
+                <span class="mono tabular" id="sfx-preview-time">${fmtTime(state.sfxPreviewTime)} / ${fmtTime(totalDur)}</span>
+              </div>
+              <button class="btn btn-sm" id="btn-sfx-fullscreen">${state.sfxFullscreen ? "✕ خروج من ملء الشاشة" : "⛶ ملء الشاشة"}</button>
+            </div>
+          </div>
+
+          <div class="sfx-controls-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <h2 class="card-title" style="margin:0">التحكم العام بمستوى المؤثرات (حماية صوت الراوي)</h2>
+              <span class="conf-badge conf-high">الحد الأقصى: ${Math.round(maxCapPct)}%</span>
+            </div>
+
+            <div class="sfx-slider-row">
+              <span>مستوى المؤثرات كلها:</span>
+              <input type="range" id="sfx-master-slider" min="0" max="100" step="1" value="${Math.round(masterPct)}" />
+              <strong class="mono tabular" id="sfx-master-val">${Math.round(masterPct)}%</strong>
+            </div>
+
+            <div class="sfx-slider-row">
+              <span>السقف الأقصى للمؤثر مقارنة بالراوي (حد أقصى 45%):</span>
+              <input type="range" id="sfx-maxcap-slider" min="10" max="${SFX_HARD_MAX_PCT}" step="1" value="${Math.round(maxCapPct)}" />
+              <strong class="mono tabular" id="sfx-maxcap-val">${Math.round(maxCapPct)}%</strong>
+            </div>
+
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
+              <input type="checkbox" id="sfx-ducking-toggle" ${ducking ? "checked" : ""} />
+              <span><strong>خفض تلقائي للمؤثر وقت كلام الراوي (Auto-Ducking)</strong> — يُطبَّق في المعاينة والرندر</span>
+            </label>
+
+            <div class="field-hint" style="margin-top:auto">
+              لن تتجاوز أي مؤثرات صوتية — حتى لو اقترحها الذكاء الاصطناعي — سقف <span class="mono">${Math.round(maxCapPct)}%</span> من صوت المتكلم.
+            </div>
+          </div>
+        </div>
+
+        <!-- CapCut-Style 3-Track Multi-Timeline -->
+        <div class="sfx-timeline-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div>
+              <h2 class="card-title" style="margin:0">التايم لاين متعدد المسارات (شبيه CapCut)</h2>
+              <div class="field-hint">انقر على المسطرة لتحريك مؤشر التشغيل، واسحب أي مؤثر أفقياً لتغيير توقيته يدوياً.</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              ${placements.length ? `<button class="btn btn-sm btn-danger" id="btn-sfx-clear-all">مسح كل المؤثرات</button>` : ""}
+            </div>
+          </div>
+
+          <div class="sfx-timeline-scroll" id="sfx-timeline-scroll">
+            <div class="sfx-tracks-canvas" id="sfx-tracks-canvas" style="width:${canvasPxWidth}px">
+              <div class="sfx-playhead" id="sfx-playhead" style="left:${totalDur > 0 ? ((state.sfxPreviewTime / totalDur) * 100).toFixed(3) : 0}%"></div>
+
+              <div class="sfx-ruler" id="sfx-ruler" title="انقر للانتقال إلى هذا التوقيت">
+                ${ticks.map((t) => `<div class="sfx-ruler-tick" style="left:${((t / totalDur) * 100).toFixed(3)}%">${t}s</div>`).join("")}
+              </div>
+
+              <!-- Track 1: Ordered Animated Scenes -->
+              <div class="sfx-track-row" title="مسار المشاهد بعد التحريك">
+                <span class="sfx-track-label">1. المشاهد</span>
+                ${tlItems.map((it) => {
+                  const leftPct = (Number(it.start) / totalDur) * 100;
+                  const widthPct = Math.max(2, (Number(it.duration) / totalDur) * 100);
+                  const hasAnim = Boolean((state.motions?.assignments || {})[String(it.segment_id)]?.type);
+                  return `<div class="sfx-track-scene-block" data-seek-sec="${it.start}" style="left:${leftPct.toFixed(3)}%;width:${widthPct.toFixed(3)}%">
+                    <span class="tabular">#${it.segment_id} ${hasAnim ? "✨" : ""}</span>
+                    <span class="mono">${Number(it.duration).toFixed(1)}s</span>
+                  </div>`;
+                }).join("")}
+              </div>
+
+              <!-- Track 2: Segmented Narration Audio -->
+              <div class="sfx-track-row" title="مسار صوت الراوي المتقطع">
+                <span class="sfx-track-label">2. صوت الراوي</span>
+                ${segs.map((s) => {
+                  const dur = Math.max(0.2, Number(s.end) - Number(s.start));
+                  const leftPct = (Number(s.start) / totalDur) * 100;
+                  const widthPct = Math.max(2, (dur / totalDur) * 100);
+                  return `<div class="sfx-track-audio-block" data-seek-sec="${s.start}" style="left:${leftPct.toFixed(3)}%;width:${widthPct.toFixed(3)}%" title="${esc(s.text)}">
+                    <span>🎙️ ${s.id}</span>
+                    <span style="overflow:hidden;text-overflow:ellipsis">${esc((s.text || "").slice(0, 24))}</span>
+                  </div>`;
+                }).join("")}
+              </div>
+
+              <!-- Track 3: Sound Effects (Draggable) -->
+              <div class="sfx-track-row" id="sfx-track-sfx" title="مسار المؤثرات الصوتية — اسحب للتحريك">
+                <span class="sfx-track-label">3. المؤثرات</span>
+                ${placements.map((pl) => {
+                  const dur = Math.max(0.5, Number(pl.duration || 1.5));
+                  const leftPct = (Number(pl.time_sec || 0) / totalDur) * 100;
+                  const widthPct = Math.max(3, (dur / totalDur) * 100);
+                  const isSel = pl.id === state.sfxSelectedPlacementId;
+                  return `<div class="sfx-placed-block ${isSel ? "selected" : ""}" data-pl-id="${esc(pl.id)}" style="left:${leftPct.toFixed(3)}%;width:${widthPct.toFixed(3)}%" title="${esc(pl.sfx_name)} (${Number(pl.time_sec).toFixed(2)}s)">
+                    <span>🔊 ${esc(pl.sfx_name)}</span>
+                    <span class="mono" style="font-size:10px">${Math.round(pl.volume_pct)}%</span>
+                  </div>`;
+                }).join("")}
+              </div>
+            </div>
+          </div>
+
+          ${selectedPl ? `
+            <div class="sfx-selected-inspector">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <strong>المؤثر المحدد: ${esc(selectedPl.sfx_name)}</strong>
+                <span class="mono">${Number(selectedPl.time_sec).toFixed(2)}s</span>
+                ${selectedPl.reason ? `<span class="field-hint">(${esc(selectedPl.reason)})</span>` : ""}
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <button class="btn btn-sm" id="btn-sfx-nudge-back">-0.25ث</button>
+                <button class="btn btn-sm" id="btn-sfx-nudge-fwd">+0.25ث</button>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px">
+                  <span>صوت المؤثر:</span>
+                  <input type="range" id="sfx-clip-vol-slider" min="1" max="${Math.round(maxCapPct)}" step="1" value="${Math.round(Math.min(maxCapPct, Number(selectedPl.volume_pct ?? 25)))}" />
+                  <span class="mono tabular" id="sfx-clip-vol-val">${Math.round(Math.min(maxCapPct, Number(selectedPl.volume_pct ?? 25)))}%</span>
+                </label>
+                <button class="btn btn-sm btn-danger" id="btn-sfx-remove-selected">حذف المؤثر</button>
+              </div>
+            </div>
+          ` : `<div class="field-hint">انقر على أي مؤثر في المسار الثالث لتعديل مستواه أو إزاحته بالمللي ثانية أو حذفه، أو أضف مؤثراً جديداً من المكتبة أدناه.</div>`}
+        </div>
+
+        <!-- Bottom Grid: Local SFX Library (1,000–2,000+ ready) + AI Settings & Placement -->
+        <div class="sfx-bottom-grid">
+          <div class="card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+              <div>
+                <h2 class="card-title" style="margin:0">مكتبة المؤثرات الصوتية (<span class="tabular">${state.sfxLibTotal}</span> ملف على الجهاز)</h2>
+                <div class="field-hint">أضف دفعات كبيرة من ملفات الصوت (حتى 1,000–2,000 مؤثر)، وعدّل أسماءها أو استمع إليها.</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <label class="btn btn-sm btn-primary" style="cursor:pointer">
+                  + إضافة دفعة ملفات
+                  <input type="file" id="sfx-batch-upload-input" accept="audio/*" multiple class="hidden" />
+                </label>
+                <button class="btn btn-sm" id="btn-sfx-ai-rename" ${state.sfxAiLoading ? "disabled" : ""}>✨ اقتراح أسماء بالـ AI</button>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
+              <input type="text" class="input" id="sfx-lib-search" placeholder="ابحث باسم المؤثر (رعد، موج، إنذار...)" value="${esc(state.sfxLibSearch)}" />
+            </div>
+
+            <div class="sfx-library-list">
+              ${state.sfxLibrary.length ? state.sfxLibrary.map((it) => {
+                const isAud = state.sfxAuditionId === it.id;
+                return `<div class="sfx-lib-row">
+                  <input type="text" class="sfx-lib-name-input" data-sfx-rename="${esc(it.id)}" value="${esc(it.name)}" title="اسم الملف الأصلي: ${esc(it.filename)}" />
+                  <span class="mono" style="font-size:11.5px;color:var(--text-2)">${Number(it.duration || 1.5).toFixed(1)}s</span>
+                  <button class="btn btn-sm" data-sfx-audition="${esc(it.id)}">${isAud ? "⏹" : "▶"}</button>
+                  <button class="btn btn-sm btn-primary" data-sfx-insert="${esc(it.id)}">+ عند ${fmtTime(state.sfxPreviewTime)}</button>
+                  <button class="btn btn-sm btn-ghost" data-sfx-delete="${esc(it.id)}" title="حذف من المكتبة">✕</button>
+                </div>`;
+              }).join("") : `<div class="empty-state" style="padding:24px 12px">
+                <p style="color:var(--text-2);margin:0">المكتبة فارغة حالياً. اضغط «+ إضافة دفعة ملفات» لاختيار ملفات صوتية من جهازك.</p>
+              </div>`}
+            </div>
+
+            ${totalPages > 1 ? `
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;font-size:12.5px">
+                <button class="btn btn-sm" id="btn-sfx-prev-page" ${state.sfxLibPage <= 0 ? "disabled" : ""}>السابق</button>
+                <span class="tabular">صفحة ${state.sfxLibPage + 1} من ${totalPages} (${state.sfxLibMatched} نتيجة)</span>
+                <button class="btn btn-sm" id="btn-sfx-next-page" ${state.sfxLibPage + 1 >= totalPages ? "disabled" : ""}>التالي</button>
+              </div>
+            ` : ""}
+          </div>
+
+          <div class="card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px">
+              <h2 class="card-title" style="margin:0">مساعد الذكاء الاصطناعي للمؤثرات (أونلاين فقط عند الطلب)</h2>
+              <span style="display:inline-flex;align-items:center;gap:6px;font-size:12px">
+                <span class="sfx-ai-status-dot ${aiConnected ? "online" : "offline"}"></span>
+                ${aiConnected ? "متصل وجاهز" : "غير متصل / غير مختبر"}
+              </span>
+            </div>
+
+            <div class="field-hint" style="margin-bottom:10px">
+              الأداة تعمل أوفلاين بالكامل. الذكاء الاصطناعي يفهم نص الفيلم وتوقيت الكلمات ويقترح أوامر منظمة من مكتبتك فقط.
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:10px">
+              <div>
+                <label class="field-label">مفتاح API (يُحفظ بأمان على جهازك)</label>
+                <input type="password" class="input" id="sfx-ai-key-input" value="${esc(apiKeyPlaceholder)}" placeholder="أدخل مفتاح Gemini API المجاني..." autocomplete="off" />
+              </div>
+
+              <div>
+                <label class="field-label">نموذج اللغة المجاني (Free LLM)</label>
+                <select class="select" id="sfx-ai-model-select">
+                  ${aiModels.map((m) => `<option value="${esc(m.id)}" ${m.id === selectedModel ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
+                </select>
+              </div>
+
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button class="btn btn-sm" id="btn-sfx-ai-save-test">اختبار اتصال وحفظ</button>
+                <button class="btn btn-sm btn-primary" id="btn-sfx-ai-plan" ${state.sfxAiLoading ? "disabled" : ""}>
+                  ${state.sfxAiLoading ? "جاري التحليل والتوزيع..." : "🤖 توزيع المؤثرات بالـ AI"}
+                </button>
+              </div>
+
+              ${state.sfxAiTestResult ? `
+                <div class="alert ${state.sfxAiTestResult.ok ? "alert-success" : "alert-error"}" style="padding:8px 12px;font-size:12.5px">
+                  ${esc(state.sfxAiTestResult.message || state.sfxAiTestResult.error || "")}
+                </div>
+              ` : ""}
+
+              ${state.sfxAiWarnings?.length ? `
+                <div class="alert alert-warning" style="padding:8px 12px;font-size:12px">
+                  <strong>تنبيهات الأمان (تم تجاهل أوامر غير صالحة دون إيقاف البرنامج):</strong>
+                  <ul style="margin:4px 0 0;padding-inline-start:18px">
+                    ${state.sfxAiWarnings.map((w) => `<li>${esc(w)}</li>`).join("")}
+                  </ul>
+                </div>
+              ` : ""}
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Bind Navigation
+    document.getElementById("btn-sfx-back-motion").onclick = () => navigate("motion");
+    document.getElementById("btn-sfx-go-export").onclick = async () => {
+      stopSfxPreview();
+      await saveSfxPlanNow();
+      await triggerExport();
+    };
+
+    // Preview Controls & Fullscreen (returns directly to same Stage 5 state)
+    document.getElementById("btn-sfx-play-toggle").onclick = () => {
+      if (state.sfxPreviewPlaying) {
+        stopSfxPreview();
+        renderSfx(outlet);
+      } else {
+        startSfxPreview();
+      }
+    };
+    document.getElementById("btn-sfx-stop").onclick = () => {
+      stopSfxPreview();
+      state.sfxPreviewTime = 0;
+      updateSfxPreviewFrame(0);
+      const b = document.getElementById("btn-sfx-play-toggle");
+      if (b) b.textContent = "▶ تشغيل المعاينة";
+    };
+    document.getElementById("btn-sfx-fullscreen").onclick = async () => {
+      state.sfxFullscreen = !state.sfxFullscreen;
+      const box = document.getElementById("sfx-preview-box");
+      if (state.sfxFullscreen && box?.requestFullscreen) {
+        try {
+          await box.requestFullscreen();
+        } catch {
+          // CSS fixed fullscreen fallback applies automatically via .is-fullscreen
+        }
+      } else if (!state.sfxFullscreen && document.fullscreenElement && document.exitFullscreen) {
+        try {
+          await document.exitFullscreen();
+        } catch {
+          // ignore
+        }
+      }
+      box?.classList.toggle("is-fullscreen", state.sfxFullscreen);
+      const fsBtn = document.getElementById("btn-sfx-fullscreen");
+      if (fsBtn) fsBtn.textContent = state.sfxFullscreen ? "✕ خروج من ملء الشاشة" : "⛶ ملء الشاشة";
+    };
+
+    // Global SFX Level, Hard Cap, Auto-Ducking
+    const masterSlider = document.getElementById("sfx-master-slider");
+    masterSlider.oninput = () => {
+      plan.master_sfx_pct = Number(masterSlider.value);
+      document.getElementById("sfx-master-val").textContent = `${Math.round(plan.master_sfx_pct)}%`;
+    };
+    masterSlider.onchange = saveSfxPlanNow;
+
+    const maxCapSlider = document.getElementById("sfx-maxcap-slider");
+    maxCapSlider.oninput = () => {
+      plan.max_sfx_pct = Math.min(SFX_HARD_MAX_PCT, Math.max(5, Number(maxCapSlider.value)));
+      document.getElementById("sfx-maxcap-val").textContent = `${Math.round(plan.max_sfx_pct)}%`;
+    };
+    maxCapSlider.onchange = async () => {
+      await saveSfxPlanNow();
+      renderSfx(outlet);
+    };
+
+    document.getElementById("sfx-ducking-toggle").onchange = async (e) => {
+      plan.ducking_enabled = Boolean(e.target.checked);
+      await saveSfxPlanNow();
+    };
+
+    // Timeline Seek on Ruler & Scene/Narration Blocks
+    const rulerEl = document.getElementById("sfx-ruler");
+    rulerEl.onclick = (e) => {
+      const rect = rulerEl.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const nextT = ratio * totalDur;
+      const wasPlaying = state.sfxPreviewPlaying;
+      stopSfxPreview();
+      updateSfxPreviewFrame(nextT);
+      if (wasPlaying) startSfxPreview();
+      else {
+        const curLbl = document.getElementById("sfx-preview-time");
+        if (curLbl) curLbl.textContent = `${fmtTime(nextT)} / ${fmtTime(totalDur)}`;
+      }
+    };
+    outlet.querySelectorAll("[data-seek-sec]").forEach((el) => {
+      el.onclick = () => {
+        const t = Number(el.dataset.seekSec || 0);
+        stopSfxPreview();
+        updateSfxPreviewFrame(t);
+      };
+    });
+
+    // Clear all
+    const clearAllBtn = document.getElementById("btn-sfx-clear-all");
+    if (clearAllBtn) {
+      clearAllBtn.onclick = async () => {
+        stopSfxPreview();
+        plan.placements = [];
+        state.sfxSelectedPlacementId = null;
+        await saveSfxPlanNow();
+        renderSfx(outlet);
+      };
+    }
+
+    // Drag-to-move SFX blocks on Track 3
+    const trackSfx = document.getElementById("sfx-track-sfx");
+    outlet.querySelectorAll("[data-pl-id]").forEach((block) => {
+      block.onpointerdown = (e) => {
+        e.stopPropagation();
+        const plId = block.dataset.plId;
+        state.sfxSelectedPlacementId = plId;
+        const pl = placements.find((x) => x.id === plId);
+        if (!pl || !trackSfx) return;
+        const startX = e.clientX;
+        const origTime = Number(pl.time_sec || 0);
+        const trackRect = trackSfx.getBoundingClientRect();
+        let moved = false;
+
+        const onMove = (mv) => {
+          const dx = mv.clientX - startX;
+          if (Math.abs(dx) > 3) moved = true;
+          const dt = (dx / Math.max(1, trackRect.width)) * totalDur;
+          const nextTime = Math.max(0, Math.min(Math.max(0, totalDur - 0.1), origTime + dt));
+          pl.time_sec = Number(nextTime.toFixed(2));
+          block.style.left = `${((pl.time_sec / totalDur) * 100).toFixed(3)}%`;
+        };
+        const onUp = async () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          if (moved) await saveSfxPlanNow();
+          renderSfx(outlet);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      };
+    });
+
+    // Selected SFX inspector controls
+    if (selectedPl) {
+      document.getElementById("btn-sfx-nudge-back").onclick = async () => {
+        selectedPl.time_sec = Math.max(0, Number((Number(selectedPl.time_sec) - 0.25).toFixed(2)));
+        await saveSfxPlanNow();
+        renderSfx(outlet);
+      };
+      document.getElementById("btn-sfx-nudge-fwd").onclick = async () => {
+        selectedPl.time_sec = Math.min(totalDur, Number((Number(selectedPl.time_sec) + 0.25).toFixed(2)));
+        await saveSfxPlanNow();
+        renderSfx(outlet);
+      };
+      const clipVolSlider = document.getElementById("sfx-clip-vol-slider");
+      clipVolSlider.oninput = () => {
+        selectedPl.volume_pct = Math.min(maxCapPct, Number(clipVolSlider.value));
+        document.getElementById("sfx-clip-vol-val").textContent = `${Math.round(selectedPl.volume_pct)}%`;
+      };
+      clipVolSlider.onchange = saveSfxPlanNow;
+
+      document.getElementById("btn-sfx-remove-selected").onclick = async () => {
+        plan.placements = placements.filter((x) => x.id !== selectedPl.id);
+        state.sfxSelectedPlacementId = null;
+        await saveSfxPlanNow();
+        renderSfx(outlet);
+      };
+    }
+
+    // Batch SFX Upload (chunks 25 files per request to handle 1,000-2,000 files reliably)
+    document.getElementById("sfx-batch-upload-input").onchange = async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (!files.length) return;
+      toast(`جاري إضافة ${files.length} ملف صوتي إلى المكتبة...`, "info");
+      let totalAdded = 0;
+      const chunkSize = 25;
+      try {
+        for (let i = 0; i < files.length; i += chunkSize) {
+          const fd = new FormData();
+          files.slice(i, i + chunkSize).forEach((f) => fd.append("files", f));
+          const res = await api("/api/sfx-library/upload", { method: "POST", body: fd });
+          totalAdded += (res.added || []).length;
+        }
+        toast(`تمت إضافة ${totalAdded} مؤثر صوتي إلى المكتبة ✓`, "success");
+        await loadSfxLibraryPage(0, state.sfxLibSearch);
+        renderSfx(outlet);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
+
+    // Library Search & Pagination
+    const searchEl = document.getElementById("sfx-lib-search");
+    let searchTimer = null;
+    searchEl.oninput = () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(async () => {
+        await loadSfxLibraryPage(0, searchEl.value.trim());
+        renderSfx(outlet);
+      }, 220);
+    };
+    const prevPageBtn = document.getElementById("btn-sfx-prev-page");
+    if (prevPageBtn) {
+      prevPageBtn.onclick = async () => {
+        await loadSfxLibraryPage(Math.max(0, state.sfxLibPage - 1), state.sfxLibSearch);
+        renderSfx(outlet);
+      };
+    }
+    const nextPageBtn = document.getElementById("btn-sfx-next-page");
+    if (nextPageBtn) {
+      nextPageBtn.onclick = async () => {
+        await loadSfxLibraryPage(state.sfxLibPage + 1, state.sfxLibSearch);
+        renderSfx(outlet);
+      };
+    }
+
+    // Library Rename, Audition, Insert at Playhead, Delete
+    outlet.querySelectorAll("[data-sfx-rename]").forEach((inp) => {
+      inp.onchange = async () => {
+        const sid = inp.dataset.sfxRename;
+        const name = inp.value.trim();
+        if (!name) return;
+        try {
+          await apiJson(`/api/sfx-library/${encodeURIComponent(sid)}`, "PATCH", { name });
+          const item = state.sfxLibrary.find((x) => x.id === sid);
+          if (item) item.name = name;
+          (plan.placements || []).forEach((pl) => {
+            if (pl.sfx_id === sid) pl.sfx_name = name;
+          });
+          toast("تم تحديث اسم المؤثر ✓", "success");
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      };
+    });
+
+    outlet.querySelectorAll("[data-sfx-audition]").forEach((btn) => {
+      btn.onclick = () => {
+        const sid = btn.dataset.sfxAudition;
+        if (state.sfxAuditionAudio) {
+          state.sfxAuditionAudio.pause();
+          state.sfxAuditionAudio = null;
+        }
+        if (state.sfxAuditionId === sid) {
+          state.sfxAuditionId = null;
+          renderSfx(outlet);
+          return;
+        }
+        const a = new Audio(`/api/sfx-library/${encodeURIComponent(sid)}/audio`);
+        state.sfxAuditionId = sid;
+        state.sfxAuditionAudio = a;
+        a.onended = () => {
+          state.sfxAuditionId = null;
+          renderSfx(outlet);
+        };
+        a.play().catch(() => {
+          state.sfxAuditionId = null;
+        });
+        renderSfx(outlet);
+      };
+    });
+
+    outlet.querySelectorAll("[data-sfx-insert]").forEach((btn) => {
+      btn.onclick = async () => {
+        const sid = btn.dataset.sfxInsert;
+        const libItem = state.sfxLibrary.find((x) => x.id === sid);
+        if (!libItem) return;
+        const newPl = {
+          id: `pl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          sfx_id: libItem.id,
+          sfx_name: libItem.name,
+          time_sec: Number(state.sfxPreviewTime.toFixed(2)),
+          duration: Number(libItem.duration || 1.5),
+          volume_pct: Math.min(maxCapPct, 25),
+          after_word: "",
+          reason: "إضافة يدوية",
+        };
+        plan.placements = [...placements, newPl].sort((a, b) => a.time_sec - b.time_sec);
+        state.sfxSelectedPlacementId = newPl.id;
+        await saveSfxPlanNow();
+        renderSfx(outlet);
+      };
+    });
+
+    outlet.querySelectorAll("[data-sfx-delete]").forEach((btn) => {
+      btn.onclick = async () => {
+        const sid = btn.dataset.sfxDelete;
+        try {
+          await api(`/api/sfx-library/${encodeURIComponent(sid)}`, { method: "DELETE" });
+          plan.placements = (plan.placements || []).filter((pl) => pl.sfx_id !== sid);
+          await saveSfxPlanNow();
+          await loadSfxLibraryPage(state.sfxLibPage, state.sfxLibSearch);
+          renderSfx(outlet);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      };
+    });
+
+    // AI Suggest Names
+    document.getElementById("btn-sfx-ai-rename").onclick = async () => {
+      const keyVal = document.getElementById("sfx-ai-key-input").value.trim();
+      const modelVal = document.getElementById("sfx-ai-model-select").value;
+      state.sfxAiLoading = true;
+      renderSfx(outlet);
+      try {
+        const res = await apiJson("/api/sfx-library/suggest-names", "POST", {
+          api_key: keyVal || "__KEEP__",
+          model: modelVal,
+          ids: state.sfxLibrary.map((x) => x.id),
+        });
+        const sugg = res.suggestions || {};
+        let renamedCount = 0;
+        for (const [sid, newName] of Object.entries(sugg)) {
+          await apiJson(`/api/sfx-library/${encodeURIComponent(sid)}`, "PATCH", { name: newName });
+          renamedCount += 1;
+        }
+        toast(renamedCount ? `تم تحديث ${renamedCount} اسماً باقتراح الذكاء الاصطناعي ✓` : "لا توجد اقتراحات جديدة.", "success");
+        await loadSfxLibraryPage(state.sfxLibPage, state.sfxLibSearch);
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        state.sfxAiLoading = false;
+        renderSfx(outlet);
+      }
+    };
+
+    // AI Test Connection & Save Key Locally
+    document.getElementById("btn-sfx-ai-save-test").onclick = async () => {
+      const keyVal = document.getElementById("sfx-ai-key-input").value.trim();
+      const modelVal = document.getElementById("sfx-ai-model-select").value;
+      try {
+        await apiJson("/api/settings/global", "PUT", {
+          ai_sfx: { api_key: keyVal || "__KEEP__", model: modelVal },
+        });
+        const res = await apiJson("/api/sfx-ai/test-connection", "POST", {
+          api_key: keyVal || "__KEEP__",
+          model: modelVal,
+        });
+        state.sfxAiTestResult = res;
+        state.globalSettings = await api("/api/settings/global");
+        toast(res.message || "تم الاتصال بنجاح ✓", "success");
+      } catch (err) {
+        state.sfxAiTestResult = { ok: false, connected: false, error: err.message };
+        toast(err.message, "error");
+      }
+      renderSfx(outlet);
+    };
+
+    // AI Auto-Place SFX (with graceful warnings if AI outputs unknown names/times)
+    document.getElementById("btn-sfx-ai-plan").onclick = async () => {
+      const keyVal = document.getElementById("sfx-ai-key-input").value.trim();
+      const modelVal = document.getElementById("sfx-ai-model-select").value;
+      state.sfxAiLoading = true;
+      state.sfxAiWarnings = [];
+      renderSfx(outlet);
+      try {
+        const res = await apiJson(`/api/projects/${p.id}/sfx-ai-suggest`, "POST", {
+          api_key: keyVal || "__KEEP__",
+          model: modelVal,
+          max_sfx_pct: maxCapPct,
+        });
+        plan.placements = res.placements || [];
+        state.sfxAiWarnings = res.ignored_warnings || [];
+        state.sfxSelectedPlacementId = plan.placements[0]?.id || null;
+        await saveSfxPlanNow();
+        toast(`تم توزيع ${plan.placements.length} مؤثر بالذكاء الاصطناعي ✓`, "success");
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        state.sfxAiLoading = false;
+        renderSfx(outlet);
+      }
+    };
+  }
+
+  // ---------- Screen 6: Export & Report ----------
   async function triggerExport() {
     if (!state.project) return;
     await saveMotionsNow();
@@ -2602,6 +3572,7 @@
               <div class="meta-line" style="justify-content:space-between"><span>تطابق الطول</span><strong style="color:var(--success-text)">فرق <span class="mono">${rep.duration_diff}s</span></strong></div>
               <div class="meta-line" style="justify-content:space-between"><span>مقاطع من الذاكرة المؤقتة (Cache)</span><strong class="tabular">${rep.cached_clips}</strong></div>
               <div class="meta-line" style="justify-content:space-between"><span>مقاطع مُصيّرة حديثاً</span><strong class="tabular">${rep.rendered_clips}</strong></div>
+              ${typeof rep.sfx_count === "number" ? `<div class="meta-line" style="justify-content:space-between"><span>المؤثرات الصوتية المدمجة</span><strong class="tabular">${rep.sfx_count} ${rep.sfx_ducking ? "· خفض تلقائي مفعّل ✓" : ""}</strong></div>` : ""}
               <div class="meta-line" style="justify-content:space-between"><span>زمن التصدير</span><strong class="mono">${rep.export_time_seconds}s</strong></div>
             </div>
             ${rep.missing_scenes?.length ? `<div class="alert alert-warning" style="margin-top:14px">مشاهد مفقودة: ${esc(rep.missing_scenes.join("، "))}</div>` : ""}
@@ -2611,17 +3582,20 @@
         </div>`
       : `<div class="empty-state">
           <h3>جاهز للتصدير النهائي</h3>
-          <p style="color:var(--text-2);margin-bottom:18px">سيتم تصيير كل مشهد بالتوازي مع حفظ الذاكرة المؤقتة ثم دمج الصوت الأصلي دون المساس به.</p>
+          <p style="color:var(--text-2);margin-bottom:18px">سيتم تصيير كل مشهد بالتوازي مع حفظ الذاكرة المؤقتة ثم دمج الصوت والمؤثرات بأمان.</p>
           <button class="btn btn-primary btn-lg" id="btn-start-export-now">بدء التصدير الآن</button>
         </div>`;
 
     outlet.innerHTML = `
       <div class="section-header">
         <div>
-          <h1 class="section-title">5. التصدير والتقرير النهائي</h1>
-          <p class="section-subtitle">ترميز موحد H.264 بدون إعادة ترميز عند الدمج، مع ذاكرة مؤقتة ذكية لكل مشهد.</p>
+          <h1 class="section-title">6. التصدير والتقرير النهائي</h1>
+          <p class="section-subtitle">ترميز موحد H.264 بدون إعادة ترميز عند الدمج، مع ذاكرة مؤقتة ذكية ومزج صوتي محمي.</p>
         </div>
-        ${rep ? `<button class="btn btn-primary" id="btn-reexport">إعادة التصدير السريع</button>` : ""}
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <button class="btn" id="btn-export-back-sfx">→ تعديل المؤثرات الصوتية</button>
+          ${rep ? `<button class="btn btn-primary" id="btn-reexport">إعادة التصدير السريع</button>` : ""}
+        </div>
       </div>
 
       ${tl ? `
@@ -2679,6 +3653,8 @@
       };
     });
 
+    const backSfxBtn = document.getElementById("btn-export-back-sfx");
+    if (backSfxBtn) backSfxBtn.onclick = () => navigate("sfx");
     const startBtn = document.getElementById("btn-start-export-now");
     if (startBtn) startBtn.onclick = triggerExport;
     const reBtn = document.getElementById("btn-reexport");
@@ -3504,6 +4480,7 @@
     else if (state.view === "cuts") renderCuts(outlet);
     else if (state.view === "scenes") renderScenes(outlet);
     else if (state.view === "motion") renderMotion(outlet);
+    else if (state.view === "sfx") renderSfx(outlet);
     else if (state.view === "export") renderExport(outlet);
     else if (state.view === "review") renderReview(outlet);
   }

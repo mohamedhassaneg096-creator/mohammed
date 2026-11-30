@@ -110,12 +110,32 @@ try {
   await checkOverflow('motion_studio_daylight');
   await page.screenshot({ path: path.join(shotsDir, 'v13_04_motion_live_snap_daylight.png') });
 
-  // Switch back to blue_night and inspect Export screen (per-scene controls)
+  // Switch back to blue_night and advance cleanly from Stage 4 (motion) -> Stage 5 (sfx)
   await page.click('[data-theme-pick="blue_night"]');
   await page.waitForTimeout(150);
+  await page.click('#btn-motion-export');
+  await page.waitForTimeout(450);
+
+  // Verify Stage 5 SFX: 3 tracks visible + placed SFX + fullscreen preview returns to same stage
+  const sfxTrackCount = await page.locator('.sfx-track-row').count();
+  if (sfxTrackCount !== 3) {
+    throw new Error(`Expected 3 CapCut tracks in Stage 5 SFX, found ${sfxTrackCount}`);
+  }
+  await page.click('#btn-sfx-fullscreen');
+  await page.waitForTimeout(200);
+  await page.click('#btn-sfx-fullscreen');
+  await page.waitForTimeout(200);
+  const stillOnSfx = await page.locator('.stepper-list [data-stage="sfx"].active').count();
+  if (stillOnSfx !== 1) {
+    throw new Error('Exiting fullscreen did not keep user on Stage 5 SFX!');
+  }
+  await checkOverflow('sfx_stage_blue_night');
+  await page.screenshot({ path: path.join(shotsDir, 'v14_05_sfx_stage.png') });
+
+  // Then proceed to Stage 6 Export
   await page.click('.stepper-list [data-stage="export"]');
   await page.waitForTimeout(350);
-  await checkOverflow('export_v13');
+  await checkOverflow('export_v14');
   await page.screenshot({ path: path.join(shotsDir, 'v13_05_export_per_scene.png') });
 
   // 5. Settings Modal: verify resource_mode options + default_motion_duration + NO Whisper strings

@@ -566,13 +566,33 @@ def export_timeline_video(
         raise RuntimeError(f"فشل دمج المقاطع: {res_concat.stderr[-500:]}")
 
     _wait_if_paused(pause_event, cancel_event)
-    emit("جاري إضافة الصوت الأصلي وتأكيد التطابق الزمني...", phase="mux", pct_override=96.0)
+    from .sfx import load_sfx_plan, mix_narration_with_sfx
+
+    sfx_plan = load_sfx_plan(project_id, projects_root=projects_root)
+    sfx_placements = sfx_plan.get("placements") or []
+    mux_audio_source = audio_path
+    mix_info: Dict[str, Any] = {"mixed_count": 0, "ducking": False}
+
+    if sfx_placements:
+        emit("جاري مزج صوت الراوي مع المؤثرات الصوتية والحد الأقصى للحماية...", phase="mix_sfx", pct_override=94.0)
+        mixed_m4a = out_dir / "mixed_audio.m4a"
+        mix_info = mix_narration_with_sfx(
+            narration_path=audio_path,
+            out_audio_path=mixed_m4a,
+            sfx_plan=sfx_plan,
+            settings=settings,
+        )
+        if mix_info.get("mixed_count", 0) > 0 and mixed_m4a.exists():
+            mux_audio_source = mixed_m4a
+
+    _wait_if_paused(pause_event, cancel_event)
+    emit("جاري إضافة الصوت وتأكيد التطابق الزمني...", phase="mux", pct_override=96.0)
     final_mp4 = out_dir / "final.mp4"
     mux_cmd = [
         "ffmpeg", "-y",
         *(["-threads", str(threads)] if threads else []),
         "-i", str(concat_mp4),
-        "-i", str(audio_path),
+        "-i", str(mux_audio_source),
         "-map", "0:v:0",
         "-map", "1:a:0",
         "-c:v", "copy",
@@ -600,6 +620,8 @@ def export_timeline_video(
         "output_dir": str(out_dir.resolve()),
         "resource_mode": prof["id"],
         "total_segments": len(items),
+        "sfx_count": mix_info.get("mixed_count", 0),
+        "sfx_ducking": bool(mix_info.get("ducking", False)),
         "missing_scenes": timeline.get("missing_scenes", []),
         "extreme_speed_videos": timeline.get("extreme_speed_videos", []),
         "low_confidence_cuts": [
