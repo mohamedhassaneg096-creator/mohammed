@@ -31,7 +31,7 @@ import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { SfxStage } from './components/SfxStage';
 import { decodeAudioFileToBuffer, encodeAudioBufferSliceToWav } from './utils/audioSlice';
 import { loadWorkspaceIDB, saveWorkspaceIDB } from './utils/idbStorage';
-import { defaultSfxPlan, SfxPlan } from './utils/sfxStore';
+import { clampSfxPlan, defaultSfxPlan, SfxPlan } from './utils/sfxStore';
 
 type Stage = 'inputs' | 'cuts' | 'scenes' | 'motion' | 'sfx' | 'export';
 type MotionType = 'zoom_in' | 'zoom_out' | 'left' | 'right' | 'snap_zoom';
@@ -269,7 +269,7 @@ export default function App() {
         if (typeof saved.motionDuration === 'number') setMotionDuration(saved.motionDuration);
         if (typeof saved.globalStrength === 'number') setGlobalStrength(saved.globalStrength);
         if (saved.renderedScenes) setRenderedScenes(saved.renderedScenes);
-        if (saved.sfxPlan) setSfxPlan(saved.sfxPlan);
+        if (saved.sfxPlan) setSfxPlan(clampSfxPlan(saved.sfxPlan));
       }
       idbHydratedRef.current = true;
     });

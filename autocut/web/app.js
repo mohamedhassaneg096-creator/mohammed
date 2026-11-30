@@ -39,6 +39,7 @@
     sfxLibMatched: 0,
     sfxLibSearch: "",
     sfxLibPage: 0,
+    sfxLibLoaded: false,
     sfxSelectedPlacementId: null,
     sfxPreviewPlaying: false,
     sfxPreviewTime: 0,
@@ -2848,10 +2849,15 @@
     _sfxRuntime.rafId = requestAnimationFrame(tick);
   }
 
-  async function renderSfx(outlet) {
+  function renderSfx(outlet) {
     const p = state.project;
-    if (!state.sfxLibrary.length && state.sfxLibTotal === 0) {
-      await loadSfxLibraryPage(0, state.sfxLibSearch);
+    if (!state.sfxLibLoaded) {
+      state.sfxLibLoaded = true;
+      loadSfxLibraryPage(0, state.sfxLibSearch).then(() => {
+        if (state.view === "sfx" && state.project && state.project.id === p?.id) {
+          renderSfx(outlet);
+        }
+      });
     }
 
     const plan = state.sfxPlan || defaultSfxPlan();

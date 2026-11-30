@@ -1,4 +1,4 @@
-const CACHE_NAME = "autocut-pwa-v1.3.0";
+const CACHE_NAME = "autocut-pwa-v1.4.0";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -44,15 +44,14 @@ self.addEventListener("fetch", (event) => {
   }
 
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request).then((resp) => {
+    fetch(event.request)
+      .then((resp) => {
         if (resp && resp.status === 200 && url.origin === self.location.origin) {
           const clone = resp.clone();
           caches.open(CACHE_NAME).then((c) => c.put(event.request, clone));
         }
         return resp;
-      });
-    })
+      })
+      .catch(() => caches.match(event.request))
   );
 });
