@@ -230,3 +230,65 @@ def plan_sfx_placements_ai(
         max_sfx_pct=max_sfx_pct,
         transcript=transcript,
     )
+
+
+def translate_scenes_ai(
+    api_key: str,
+    scenes: List[Dict[str, Any]],
+    model: str = "gemini-4-hydrogen",
+) -> Dict[str, Dict[str, str]]:
+    """
+    Translate scene dialogue lines so every scene always has:
+      - `ar`: accurate Arabic text of what was said in the scene
+      - `en`: original text (if non-Arabic) or accurate English translation (if source is Arabic)
+    """
+    key = (api_key or "").strip()
+    if not key:
+        raise ValueError("يرجى إدخال وحفظ مفتاح الـ API لترجمة نصوص المشاهد.")
+
+    batch = [
+        {"id": str(s.get("id")), "text": str(s.get("text") or "").strip()}
+        for s in (scenes or [])[:60]
+        if str(s.get("text") or "").strip()
+    ]
+    if not batch:
+        return {}
+
+    chosen = _clean_model_id(model)
+    prompt = (
+        "لكل مشهد في المصفوفة التالية، أعد ترجمة دقيقة وواضحة لما قيل في المشهد بصيغة JSON فقط "
+        "على شكل مصفوفة كائنات: [{\"id\": \"...\", \"ar\": \"...\", \"en\": \"...\"}].\n"
+        "- الحقل ar يجب أن يكون دائماً باللغة العربية الفصحى السلسة ويعبّر عما قيل في المشهد بالضبط.\n"
+        "- الحقل en: إذا كان النص الأصلي بالإنجليزية أو أي لغة غير العربية أعده باللغة الإنجليزية (أو كما هو إذا كان إنجليزياً واضحاً)، "
+        "وإذا كان النص الأصلي بالعربية فترجمه إلى الإنجليزية بدقة.\n"
+        "- لا تضف أي شرح أو زخرفة أو علامات إضافية، فقط النص المترجم.\n"
+        f"المشاهد:\n{json.dumps(batch, ensure_ascii=False)}"
+    )
+    url = f"{GEMINI_API_BASE}/models/{chosen}:generateContent"
+    resp = _http_json(
+        url,
+        method="POST",
+        headers={"x-goog-api-key": key},
+        payload={
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        },
+        timeout=30.0,
+    )
+    raw_txt = _extract_gemini_json_text(resp)
+    try:
+        parsed = json.loads(raw_txt)
+    except Exception:
+        return {}
+
+    out: Dict[str, Dict[str, str]] = {}
+    if isinstance(parsed, list):
+        for entry in parsed:
+            if isinstance(entry, dict) and entry.get("id") is not None:
+                sid = str(entry["id"])
+                ar = str(entry.get("ar") or "").strip()
+                en = str(entry.get("en") or "").strip()
+                if ar or en:
+                    out[sid] = {"ar": ar, "en": en}
+    return out
+

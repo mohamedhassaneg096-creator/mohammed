@@ -253,3 +253,17 @@ def load_motions(project_id: str, projects_root: Optional[Path] = None) -> Dict[
     if not data:
         return {"global_strength": 15, "assignments": {}}
     return data
+
+
+def save_scene_translations(project_id: str, data: Dict[str, Any], projects_root: Optional[Path] = None) -> None:
+    pdir = get_project_dir(project_id, projects_root)
+    _atomic_write_json(pdir / "scene_translations.json", data)
+
+
+def load_scene_translations(project_id: str, projects_root: Optional[Path] = None) -> Dict[str, Any]:
+    pdir = get_project_dir(project_id, projects_root)
+    data = _read_json(pdir / "scene_translations.json")
+    if not data or not isinstance(data.get("items"), dict):
+        return {"items": {}}
+    return data
+

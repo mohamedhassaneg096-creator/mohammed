@@ -29,6 +29,14 @@ console.log('Bridge:', ready);
 
 const browser = await chromium.launch({ headless: true });
 const page = await browser.newPage({ viewport: { width: 1366, height: 820 } });
+const pageErrors = [];
+page.on('pageerror', (err) => pageErrors.push(`pageerror: ${err.message}`));
+page.on('console', (msg) => {
+  if (msg.type() === 'error') {
+    const txt = msg.text();
+    if (!txt.includes('favicon')) pageErrors.push(`console.error: ${txt}`);
+  }
+});
 
 async function checkOverflow(label) {
   const res = await page.evaluate(() => ({
@@ -80,21 +88,32 @@ try {
   await checkOverflow('cuts_capcut_track');
   await page.screenshot({ path: path.join(shotsDir, 'v13_03_cuts_capcut_audio_track.png') });
 
-  // 4. Screen 4: Free-order Motion Studio + Instant Live Animation + Snap Zoom + #4C8DFF focus dot
+  // 4. Screen 4: Free-order Motion Studio + Plain Bilingual Caption + Audio+Motion Preview + Snap Zoom + #4C8DFF focus dot
   await page.click('.stepper-list [data-stage="motion"]');
-  await page.waitForTimeout(350);
+  await page.waitForTimeout(450);
 
   // Free-order jump directly to the last image scene (#5) without animating earlier scenes!
   const lastThumb = page.locator('.strip-item').last();
   await lastThumb.click();
-  await page.waitForTimeout(250);
+  await page.waitForTimeout(300);
   const selectedLabel = await page.locator('.motion-controls-bar .meta-line').textContent();
   console.log('Free-order jump label:', selectedLabel);
   if (!selectedLabel || !selectedLabel.includes('#5')) {
     throw new Error(`Free-order jump did not land on scene #5: ${selectedLabel}`);
   }
 
-  // Click Instant Preview ("▶ تحريك المشهد") and Snap Zoom ("⚡ حركة خاطفة")
+  // Verify bilingual plain caption above motion controls (Arabic top + English bottom, no extra widgets inside)
+  const capAr = (await page.locator('#motion-scene-caption .motion-caption-ar').textContent() || '').trim();
+  const capOrig = (await page.locator('#motion-scene-caption .motion-caption-orig').textContent() || '').trim();
+  const capExtraControls = await page.locator('#motion-scene-caption button, #motion-scene-caption input').count();
+  console.log('Stage 4 caption:', { capAr, capOrig, capExtraControls });
+  if (!capAr || !capOrig || capExtraControls !== 0) {
+    throw new Error(`Invalid Stage 4 bilingual caption: ar=${capAr}, orig=${capOrig}, extra=${capExtraControls}`);
+  }
+
+  // Click Instant Audio+Motion Preview ("▶ تشغيل بالصوت والحركة"), Instant Preview ("▶ تحريك المشهد"), and Snap Zoom ("⚡ حركة خاطفة")
+  await page.click('#btn-play-motion-audio');
+  await page.waitForTimeout(300);
   await page.click('#btn-animate-scene-now');
   await page.waitForTimeout(250);
   await page.click('#btn-snap-zoom-now');
@@ -150,6 +169,11 @@ try {
   }
   await page.screenshot({ path: path.join(shotsDir, 'v13_06_settings_resource_modes.png') });
   await page.click('#set-close');
+
+  if (pageErrors.length > 0) {
+    throw new Error(`Browser errors detected:\n${pageErrors.join('\n')}`);
+  }
+  console.log('ALL_SCREENSHOTS_AND_CHECKS_PASSED');
 } finally {
   await browser.close();
   pyProc.kill();

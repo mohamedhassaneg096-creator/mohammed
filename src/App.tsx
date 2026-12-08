@@ -31,7 +31,7 @@ import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { SfxStage } from './components/SfxStage';
 import { decodeAudioFileToBuffer, encodeAudioBufferSliceToWav } from './utils/audioSlice';
 import { loadWorkspaceIDB, saveWorkspaceIDB } from './utils/idbStorage';
-import { clampSfxPlan, defaultSfxPlan, SfxPlan } from './utils/sfxStore';
+import { clampSfxPlan, defaultSfxPlan, loadSfxAiSettings, SfxPlan } from './utils/sfxStore';
 
 type Stage = 'inputs' | 'cuts' | 'scenes' | 'motion' | 'sfx' | 'export';
 type MotionType = 'zoom_in' | 'zoom_out' | 'left' | 'right' | 'snap_zoom';
@@ -156,6 +156,40 @@ const INITIAL_SEGMENTS: CutSegment[] = [
   },
 ];
 
+interface SceneTranslationEntry {
+  source: string;
+  ar: string;
+  en: string;
+}
+
+const INITIAL_SCENE_TRANSLATIONS: Record<number, SceneTranslationEntry> = {
+  1: {
+    source: 'في قلب الأندلس بدأت قصة حضارة مضيئة',
+    ar: 'في قلب الأندلس بدأت قصة حضارة مضيئة',
+    en: 'In the heart of Andalusia, the story of a radiant civilization began',
+  },
+  2: {
+    source: 'كانت قرطبة مركزاً للعلم والعمارة والفنون',
+    ar: 'كانت قرطبة مركزاً للعلم والعمارة والفنون',
+    en: 'Cordoba was a center of science, architecture, and the arts',
+  },
+  3: {
+    source: 'وتدفقت المياه في حدائق قصر الحمراء',
+    ar: 'وتدفقت المياه في حدائق قصر الحمراء',
+    en: 'And water flowed through the gardens of the Alhambra Palace',
+  },
+  4: {
+    source: 'وازدهرت المكتبات والمدارس في كل مدينة',
+    ar: 'وازدهرت المكتبات والمدارس في كل مدينة',
+    en: 'Libraries and schools flourished in every city',
+  },
+  5: {
+    source: 'وبقي أثر تلك الحقبة خالداً حتى يومنا هذا',
+    ar: 'وبقي أثر تلك الحقبة خالداً حتى يومنا هذا',
+    en: 'And the legacy of that era remained timeless until today',
+  },
+};
+
 function fmtTime(sec: number): string {
   const s = Math.max(0, sec);
   const m = Math.floor(s / 60);
@@ -208,9 +242,13 @@ export default function App() {
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Stage 2 per-scene render status & Stage 5 SFX plan
+  // Stage 2 per-scene render status & Stage 5 SFX plan & Stage 4 bilingual captions
   const [renderedScenes, setRenderedScenes] = useState<Record<number, boolean>>({});
   const [sfxPlan, setSfxPlan] = useState<SfxPlan>(() => defaultSfxPlan());
+  const [sceneTranslations, setSceneTranslations] = useState<Record<number, SceneTranslationEntry>>(
+    () => INITIAL_SCENE_TRANSLATIONS
+  );
+  const [translatingScenes, setTranslatingScenes] = useState(false);
 
   // Two-stage chunked job state (with Pause / Resume & ETA)
   const [jobActive, setJobActive] = useState(false);
@@ -224,9 +262,12 @@ export default function App() {
 
   // Instant Live Motion Preview state (Stage 4)
   const [livePreviewSegId, setLivePreviewSegId] = useState<number | null>(null);
+  const [livePreviewWithAudio, setLivePreviewWithAudio] = useState(false);
   const [livePreviewElapsed, setLivePreviewElapsed] = useState(0);
   const [liveTransform, setLiveTransform] = useState('scale(1) translate3d(0%, 0%, 0)');
   const previewRafRef = useRef<number | null>(null);
+  const previewAudioRef = useRef<{ audio: HTMLAudioElement; revokeUrl: string | null } | null>(null);
+  const attemptedTranslationKeysRef = useRef<Set<string>>(new Set());
 
   // Bottom thumbnail auto-scroll refs
   const thumbRefs = useRef<Record<number, HTMLButtonElement | null>>({});
@@ -236,6 +277,7 @@ export default function App() {
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [savedLabel, setSavedLabel] = useState('تم الحفظ ✓');
   const idbHydratedRef = useRef(false);
+  const [idbReady, setIdbReady] = useState(false);
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const isOnline = useOnlineStatus();
@@ -254,6 +296,7 @@ export default function App() {
       globalStrength?: number;
       renderedScenes?: Record<number, boolean>;
       sfxPlan?: SfxPlan;
+      sceneTranslations?: Record<number, SceneTranslationEntry>;
     }>().then((saved) => {
       if (!active) return;
       if (saved) {
@@ -270,8 +313,10 @@ export default function App() {
         if (typeof saved.globalStrength === 'number') setGlobalStrength(saved.globalStrength);
         if (saved.renderedScenes) setRenderedScenes(saved.renderedScenes);
         if (saved.sfxPlan) setSfxPlan(clampSfxPlan(saved.sfxPlan));
+        if (saved.sceneTranslations) setSceneTranslations(saved.sceneTranslations);
       }
       idbHydratedRef.current = true;
+      setIdbReady(true);
     });
     return () => {
       active = false;
@@ -294,10 +339,11 @@ export default function App() {
         globalStrength,
         renderedScenes,
         sfxPlan,
+        sceneTranslations,
       }).then(() => setSavedLabel('تم الحفظ محلياً ✓'));
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [theme, projectName, rawText, segments, assignments, resourceMode, motionDuration, globalStrength, renderedScenes, sfxPlan]);
+  }, [theme, projectName, rawText, segments, assignments, resourceMode, motionDuration, globalStrength, renderedScenes, sfxPlan, sceneTranslations]);
 
   // Smoothly center the selected scene in the bottom timeline strip (free-order navigation)
   useEffect(() => {
@@ -308,6 +354,75 @@ export default function App() {
     }
   }, [currentImageId, stage]);
 
+  // Auto-translate uncached scenes into Arabic + English/original when entering Stage 4
+  useEffect(() => {
+    if (stage !== 'motion' || !isOnline || !idbReady) return;
+    const missing = segments.filter((seg) => {
+      const src = (seg.text || seg.matchedText || '').trim();
+      if (!src) return false;
+      const attemptKey = `${seg.id}:${src}`;
+      if (attemptedTranslationKeysRef.current.has(attemptKey)) return false;
+      const existing = sceneTranslations[seg.id];
+      return !existing || existing.source !== src || !existing.ar || !existing.en;
+    });
+    if (missing.length === 0) return;
+
+    for (const seg of missing) {
+      const src = (seg.text || seg.matchedText || '').trim();
+      attemptedTranslationKeysRef.current.add(`${seg.id}:${src}`);
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    setTranslatingScenes(true);
+
+    const aiCfg = loadSfxAiSettings();
+    fetch('/api/motion/translate-scenes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        apiKey: aiCfg.apiKey || undefined,
+        model: aiCfg.model || undefined,
+        scenes: missing.map((seg) => ({
+          id: seg.id,
+          text: (seg.text || seg.matchedText || '').trim(),
+        })),
+      }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const itemsMap = data?.translations || data?.items;
+        if (cancelled || !data?.ok || !itemsMap) return;
+        setSceneTranslations((prev) => {
+          const next = { ...prev };
+          for (const seg of missing) {
+            const item = itemsMap[String(seg.id)] || itemsMap[seg.id];
+            const src = (seg.text || seg.matchedText || '').trim();
+            if (item && (item.ar || item.en)) {
+              next[seg.id] = {
+                source: src,
+                ar: String(item.ar || src).trim(),
+                en: String(item.en || src).trim(),
+              };
+            }
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        // Silent offline/fallback handling
+      })
+      .finally(() => {
+        if (!cancelled) setTranslatingScenes(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [stage, isOnline, idbReady, segments, sceneTranslations]);
+
   // Cleanup animation frame & audio playback on unmount
   useEffect(() => {
     return () => {
@@ -315,6 +430,17 @@ export default function App() {
       if (audioElRef.current) {
         audioElRef.current.pause();
         audioElRef.current = null;
+      }
+      if (previewAudioRef.current) {
+        try {
+          previewAudioRef.current.audio.pause();
+          if (previewAudioRef.current.revokeUrl) {
+            URL.revokeObjectURL(previewAudioRef.current.revokeUrl);
+          }
+        } catch {
+          // ignore
+        }
+        previewAudioRef.current = null;
       }
     };
   }, []);
@@ -345,31 +471,67 @@ export default function App() {
       cancelAnimationFrame(previewRafRef.current);
       previewRafRef.current = null;
     }
+    if (previewAudioRef.current) {
+      try {
+        previewAudioRef.current.audio.pause();
+        if (previewAudioRef.current.revokeUrl) {
+          URL.revokeObjectURL(previewAudioRef.current.revokeUrl);
+        }
+      } catch {
+        // ignore
+      }
+      previewAudioRef.current = null;
+    }
     setLivePreviewSegId(null);
+    setLivePreviewWithAudio(false);
     setLivePreviewElapsed(0);
     setLiveTransform('scale(1) translate3d(0%, 0%, 0)');
   };
 
   const playInstantSceneMotion = (
     overrideType?: MotionType,
-    overrideFocus?: { x: number; y: number }
+    overrideFocus?: { x: number; y: number },
+    withAudio = false
   ) => {
     if (!activeImage) return;
+    const targetSegId = activeImage.id;
     stopLivePreview();
 
-    const assigned = assignments[activeImage.id];
+    const assigned = assignments[targetSegId];
     const mType: MotionType = overrideType ?? assigned?.type ?? motionTab;
     const fx = overrideFocus?.x ?? assigned?.x ?? 0.5;
     const fy = overrideFocus?.y ?? assigned?.y ?? 0.5;
     const strength = (assigned?.strength ?? globalStrength) / 100;
-    const dur = Math.max(2.0, Math.min(6.0, assigned?.duration ?? motionDuration));
+    const sceneSliceDur = Math.max(0.4, activeImage.end - activeImage.start);
+    const dur = withAudio
+      ? sceneSliceDur
+      : Math.max(2.0, Math.min(6.0, assigned?.duration ?? motionDuration));
     const useEase = assigned?.ease ?? true;
 
-    setLivePreviewSegId(activeImage.id);
+    let audioEl: HTMLAudioElement | null = null;
+    if (withAudio) {
+      const cachedClip = slicedClips[targetSegId];
+      let clipUrl = cachedClip?.url || '';
+      let revokeUrl: string | null = null;
+      if (!clipUrl) {
+        const blob = encodeAudioBufferSliceToWav(audioBuffer, activeImage.start, activeImage.end, targetSegId);
+        clipUrl = URL.createObjectURL(blob);
+        revokeUrl = clipUrl;
+      }
+      audioEl = new Audio(clipUrl);
+      previewAudioRef.current = { audio: audioEl, revokeUrl };
+      audioEl.play().catch(() => {});
+    }
+
+    setLivePreviewSegId(targetSegId);
+    setLivePreviewWithAudio(withAudio);
     const startTs = performance.now();
 
     const step = (now: number) => {
-      const elapsedSec = (now - startTs) / 1000;
+      let elapsedSec = (now - startTs) / 1000;
+      if (audioEl && !audioEl.paused && Number.isFinite(audioEl.currentTime) && audioEl.currentTime > 0) {
+        elapsedSec = audioEl.currentTime;
+      }
       const u = Math.min(1, elapsedSec / dur);
       const t = mType === 'snap_zoom' ? snapCurve(u) : useEase ? easeOutCubic(u) : u;
 
@@ -401,14 +563,19 @@ export default function App() {
         `translate3d(${panX.toFixed(2)}%, ${panY.toFixed(2)}%, 0) scale(${scale.toFixed(4)})`
       );
 
-      if (u < 1) {
+      const audioEnded = audioEl ? audioEl.ended : false;
+      if (u < 1 && !audioEnded) {
         previewRafRef.current = requestAnimationFrame(step);
       } else {
         previewRafRef.current = null;
-        window.setTimeout(() => {
-          setLivePreviewSegId((curr) => (curr === activeImage.id ? null : curr));
-          setLiveTransform('scale(1) translate3d(0%, 0%, 0)');
-        }, 420);
+        if (withAudio) {
+          stopLivePreview();
+        } else {
+          window.setTimeout(() => {
+            setLivePreviewSegId((curr) => (curr === targetSegId ? null : curr));
+            setLiveTransform('scale(1) translate3d(0%, 0%, 0)');
+          }, 420);
+        }
       }
     };
 
@@ -773,7 +940,10 @@ export default function App() {
             return (
               <React.Fragment key={st.id}>
                 <button
-                  onClick={() => setStage(st.id)}
+                  onClick={() => {
+                    stopLivePreview();
+                    setStage(st.id);
+                  }}
                   className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-sm font-medium border transition-colors cursor-pointer whitespace-nowrap"
                   style={{
                     background: active ? 'rgba(108,155,255,0.14)' : 'transparent',
@@ -1398,6 +1568,48 @@ export default function App() {
               </button>
             </div>
 
+            {activeImage && (() => {
+              const rawSrc = (activeImage.text || activeImage.matchedText || '').trim();
+              const cached = sceneTranslations[activeImage.id];
+              const hasArabic = /[\u0600-\u06FF]/.test(rawSrc);
+              const arText =
+                cached && cached.source === rawSrc
+                  ? cached.ar
+                  : hasArabic
+                    ? rawSrc
+                    : translatingScenes
+                      ? 'جاري الترجمة...'
+                      : '';
+              const origText =
+                cached && cached.source === rawSrc
+                  ? hasArabic
+                    ? cached.en
+                    : rawSrc || cached.en
+                  : hasArabic
+                    ? cached?.en || ''
+                    : rawSrc;
+
+              if (!arText && !origText) return null;
+              return (
+                <div
+                  data-testid="motion-scene-caption"
+                  className="rounded-xl border px-4 py-3 mb-4 space-y-1"
+                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                >
+                  {arText && (
+                    <div className="text-base font-semibold leading-relaxed" dir="rtl">
+                      {arText}
+                    </div>
+                  )}
+                  {origText && (
+                    <div className="text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }} dir="auto">
+                      {origText}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             <div className="flex items-center justify-between gap-4 mb-4 flex-wrap">
               <div
                 className="inline-flex flex-wrap p-1 rounded-xl border gap-1"
@@ -1474,7 +1686,26 @@ export default function App() {
                       صورة {activeIdx + 1} من {imageSegments.length} · مشهد #{activeImage.id}
                     </span>
                     <div className="flex items-center gap-2 flex-wrap">
-                      {livePreviewSegId === activeImage.id ? (
+                      {livePreviewSegId === activeImage.id && livePreviewWithAudio ? (
+                        <button
+                          onClick={stopLivePreview}
+                          className="px-3 py-1 rounded-lg bg-slate-700 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Square className="w-3 h-3" />
+                          إيقاف الصوت والحركة ({livePreviewElapsed.toFixed(1)}ث)
+                        </button>
+                      ) : (
+                        <button
+                          onClick={() => playInstantSceneMotion(undefined, undefined, true)}
+                          className="px-3 py-1 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
+                          style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+                        >
+                          <Play className="w-3 h-3" />
+                          تشغيل بالصوت والحركة
+                        </button>
+                      )}
+
+                      {livePreviewSegId === activeImage.id && !livePreviewWithAudio ? (
                         <button
                           onClick={stopLivePreview}
                           className="px-3 py-1 rounded-lg bg-slate-700 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
@@ -1484,9 +1715,9 @@ export default function App() {
                         </button>
                       ) : (
                         <button
-                          onClick={() => playInstantSceneMotion()}
-                          className="px-3 py-1 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
-                          style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+                          onClick={() => playInstantSceneMotion(undefined, undefined, false)}
+                          className="px-3 py-1 rounded-lg border font-semibold flex items-center gap-1.5 cursor-pointer"
+                          style={{ borderColor: 'var(--border)', background: 'var(--bg-surface)', color: 'var(--text-primary)' }}
                         >
                           <Play className="w-3 h-3" />
                           تحريك المشهد
@@ -1549,7 +1780,11 @@ export default function App() {
 
                     {livePreviewSegId === activeImage.id && (
                       <div className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-md bg-black/70 text-white text-[11px] font-mono tabular-nums pointer-events-none">
-                        ▶ عرض مباشر · {livePreviewElapsed.toFixed(1)} / {motionDuration.toFixed(1)}ث
+                        {livePreviewWithAudio ? '🔊 صوت + حركة' : '▶ عرض مباشر'} · {livePreviewElapsed.toFixed(1)} /{' '}
+                        {(livePreviewWithAudio
+                          ? Math.max(0.4, activeImage.end - activeImage.start)
+                          : Math.max(2.0, Math.min(6.0, assignments[activeImage.id]?.duration ?? motionDuration))
+                        ).toFixed(1)}ث
                       </div>
                     )}
 

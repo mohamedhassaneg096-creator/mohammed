@@ -32,11 +32,13 @@ from .project import (
     load_cuts,
     load_motions,
     load_project,
+    load_scene_translations,
     load_transcript,
     logger,
     save_cuts,
     save_motions,
     save_project,
+    save_scene_translations,
     save_transcript,
 )
 from .render import (
@@ -70,6 +72,7 @@ from .sfx_ai import (
     plan_sfx_placements_ai,
     suggest_sfx_names_ai,
     test_ai_connection,
+    translate_scenes_ai,
 )
 from .timeline import TimelineInvariantError, build_timeline
 from .transcribe import probe_media_duration
@@ -261,6 +264,7 @@ def api_get_project(project_id: str) -> Dict[str, Any]:
     pdir = get_project_dir(project_id)
     has_output = (pdir / "output" / "final.mp4").exists()
     sfx_plan = load_sfx_plan(project_id)
+    scene_translations = load_scene_translations(project_id)
     return {
         "ok": True,
         "project": meta,
@@ -268,6 +272,7 @@ def api_get_project(project_id: str) -> Dict[str, Any]:
         "timeline": timeline,
         "motions": motions,
         "sfx_plan": sfx_plan,
+        "scene_translations": scene_translations,
         "transcript": transcript,
         "has_transcript": transcript is not None,
         "has_output": has_output,
@@ -858,9 +863,20 @@ async def api_preview_motion(project_id: str, payload: Dict[str, Any]) -> Dict[s
         old.unlink(missing_ok=True)
 
     prof = get_resource_profile(meta.get("settings"))
+    cuts = load_cuts(project_id) or {}
+    seg = next((s for s in (cuts.get("segments") or []) if int(s.get("id", -1)) == seg_id), None)
+    seg_dur = None
+    if seg:
+        seg_dur = max(0.4, float(seg.get("end", 0)) - float(seg.get("start", 0)))
+        dur_s = seg_dur
+        frame_count = max(12, int(round(dur_s * preview_fps)))
+
+    audio_path = meta.get("audio_path")
+    has_audio = bool(audio_path and Path(audio_path).exists() and seg)
+    vid_only = pdir / "previews" / f"vid_{preview_name}"
     render_image_motion_clip(
         src_image=Path(scene["path"]),
-        out_clip=out_mp4,
+        out_clip=vid_only if has_audio else out_mp4,
         frame_count=frame_count,
         width=854,
         height=480,
@@ -870,10 +886,100 @@ async def api_preview_motion(project_id: str, payload: Dict[str, Any]) -> Dict[s
         global_strength=global_strength,
         ffmpeg_threads=prof["ffmpeg_threads"] or None,
     )
+
+    if has_audio and vid_only.exists():
+        start_s = max(0.0, float(seg.get("start", 0.0)))
+        mux_cmd = [
+            "ffmpeg", "-y",
+            *(["-threads", str(prof["ffmpeg_threads"])] if prof["ffmpeg_threads"] else []),
+            "-i", str(vid_only),
+            "-ss", f"{start_s:.3f}",
+            "-t", f"{dur_s:.3f}",
+            "-i", str(audio_path),
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-shortest",
+            str(out_mp4),
+        ]
+        mux_res = subprocess.run(mux_cmd, capture_output=True, text=True)
+        if mux_res.returncode == 0 and out_mp4.exists():
+            vid_only.unlink(missing_ok=True)
+        else:
+            os.replace(vid_only, out_mp4)
+
     return {
         "ok": True,
         "preview_url": f"/api/projects/{project_id}/previews/{preview_name}",
     }
+
+
+@app.post("/api/projects/{project_id}/translate-scenes")
+async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Translate uncached scene texts to Arabic + English/original and persist offline in scene_translations.json."""
+    import hashlib
+
+    payload = payload or {}
+    try:
+        load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+
+    cuts = load_cuts(project_id) or {}
+    segments = cuts.get("segments") or []
+    cached = load_scene_translations(project_id)
+    items: Dict[str, Dict[str, str]] = dict(cached.get("items") or {})
+
+    to_translate: List[Dict[str, Any]] = []
+    for seg in segments:
+        sid = str(seg.get("id"))
+        src = str(seg.get("text") or seg.get("matched_text") or "").strip()
+        if not src:
+            continue
+        shash = hashlib.sha1(src.encode("utf-8")).hexdigest()[:16]
+        prev = items.get(sid)
+        if prev and prev.get("source_hash") == shash and prev.get("ar"):
+            continue
+        to_translate.append({"id": sid, "text": src, "hash": shash})
+
+    if not to_translate:
+        return {"ok": True, "scene_translations": {"items": items}}
+
+    saved_ai = load_global_settings().get("ai_sfx") or {}
+    raw_key = payload.get("api_key")
+    api_key = (
+        (saved_ai.get("api_key") or os.environ.get("GEMINI_API_KEY", ""))
+        if (raw_key is None or raw_key == "__KEEP__")
+        else str(raw_key).strip()
+    )
+    model = str(payload.get("model") or saved_ai.get("model") or "gemini-4-hydrogen").strip()
+
+    if not api_key:
+        return {
+            "ok": False,
+            "missing_key": True,
+            "error": "لا يوجد مفتاح API محفوظ لترجمة المشاهد.",
+            "scene_translations": {"items": items},
+        }
+
+    try:
+        for i in range(0, len(to_translate), 40):
+            chunk = to_translate[i : i + 40]
+            translated = translate_scenes_ai(api_key=api_key, scenes=chunk, model=model)
+            for row in chunk:
+                sid = row["id"]
+                tr = translated.get(sid) or {}
+                if tr.get("ar") or tr.get("en"):
+                    items[sid] = {
+                        "source_hash": row["hash"],
+                        "source": row["text"],
+                        "ar": tr.get("ar") or row["text"],
+                        "en": tr.get("en") or row["text"],
+                    }
+        save_scene_translations(project_id, {"items": items})
+        return {"ok": True, "scene_translations": {"items": items}}
+    except (ValueError, ConnectionError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc), "scene_translations": {"items": items}}
 
 
 @app.post("/api/projects/{project_id}/export-scene/{seg_id}")

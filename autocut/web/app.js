@@ -66,6 +66,11 @@
     previewVideoUrl: null,
     liveAnimRaf: null,
     liveAnimatingSegId: null,
+    liveAnimAudio: null,
+    liveAnimWithAudio: false,
+    sceneTranslations: {},
+    sceneTranslationsLoading: false,
+    sceneTranslationsAttemptedPid: null,
     sceneOutputs: {}, // seg_id -> output url
     sliceClipPlayingId: null,
     deferredInstallPrompt: null,
@@ -451,6 +456,9 @@
   }
 
   async function navigate(view) {
+    if (state.view === "motion" && view !== "motion") {
+      stopLiveMotionPreview();
+    }
     if (state.view === "sfx" && view !== "sfx") {
       stopSfxPreview();
       state.sfxFullscreen = false;
@@ -488,6 +496,9 @@
     state.timeline = data.timeline;
     state.motions = data.motions || { global_strength: 15, assignments: {} };
     state.sfxPlan = data.sfx_plan || defaultSfxPlan();
+    state.sceneTranslations = data.scene_translations?.items || {};
+    state.sceneTranslationsLoading = false;
+    state.sceneTranslationsAttemptedPid = null;
     state.sfxSelectedPlacementId = null;
     state.sfxPreviewTime = 0;
     state.sfxFullscreen = false;
@@ -1998,12 +2009,99 @@
     return getImageItems();
   }
 
+  function getMotionSceneCaptionLines(segId) {
+    const seg = (state.cuts?.segments || []).find((s) => Number(s.id) === Number(segId));
+    const item = (state.timeline?.items || []).find((it) => Number(it.segment_id) === Number(segId));
+    const rawSrc = String(seg?.text || seg?.matched_text || item?.text || "").trim();
+    const cached = (state.sceneTranslations || {})[String(segId)];
+    const hasArabic = /[\u0600-\u06FF]/.test(rawSrc);
+
+    let arLine = "";
+    let origLine = "";
+
+    if (cached && (cached.source === rawSrc || !rawSrc)) {
+      arLine = cached.ar || (hasArabic ? rawSrc : "");
+      origLine = hasArabic ? (cached.en || "") : rawSrc;
+    } else if (hasArabic) {
+      arLine = rawSrc;
+      origLine = cached?.en || "";
+    } else if (rawSrc) {
+      arLine = state.sceneTranslationsLoading ? "جاري الترجمة..." : "";
+      origLine = rawSrc;
+    }
+
+    return { arLine, origLine, rawSrc };
+  }
+
+  function updateMotionCaptionDom(segId) {
+    const box = document.getElementById("motion-scene-caption");
+    if (!box) return;
+    const { arLine, origLine } = getMotionSceneCaptionLines(segId);
+    if (!arLine && !origLine) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML = `
+      ${arLine ? `<div class="motion-caption-ar" dir="rtl">${esc(arLine)}</div>` : ""}
+      ${origLine ? `<div class="motion-caption-orig" dir="auto">${esc(origLine)}</div>` : ""}
+    `;
+  }
+
+  async function ensureMotionTranslations() {
+    const p = state.project;
+    if (!p || state.sceneTranslationsLoading || state.sceneTranslationsAttemptedPid === p.id) return;
+    const segs = state.cuts?.segments || [];
+    const needsFetch = segs.some((s) => {
+      const src = String(s.text || s.matched_text || "").trim();
+      if (!src) return false;
+      const c = (state.sceneTranslations || {})[String(s.id)];
+      return !c || c.source !== src || !c.ar || !c.en;
+    });
+    if (!needsFetch) return;
+
+    state.sceneTranslationsAttemptedPid = p.id;
+    state.sceneTranslationsLoading = true;
+    if (state.view === "motion" && state.motionCurrentSegId != null) {
+      updateMotionCaptionDom(state.motionCurrentSegId);
+    }
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(p.id)}/translate-scenes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => null);
+      if (data?.scene_translations?.items) {
+        state.sceneTranslations = data.scene_translations.items;
+      }
+    } catch {
+      // Offline without cached translations: stay quiet and show source text cleanly
+    } finally {
+      state.sceneTranslationsLoading = false;
+      if (state.view === "motion" && state.motionCurrentSegId != null) {
+        updateMotionCaptionDom(state.motionCurrentSegId);
+      }
+    }
+  }
+
   function stopLiveMotionPreview() {
     if (state.liveAnimRaf) {
       cancelAnimationFrame(state.liveAnimRaf);
       state.liveAnimRaf = null;
     }
+    if (state.liveAnimAudio) {
+      try {
+        state.liveAnimAudio.pause();
+        state.liveAnimAudio.src = "";
+      } catch {
+        // ignore
+      }
+      state.liveAnimAudio = null;
+    }
     state.liveAnimatingSegId = null;
+    state.liveAnimWithAudio = false;
     const imgEl = document.getElementById("stage-preview-img");
     if (imgEl) {
       imgEl.style.transform = "none";
@@ -2011,29 +2109,96 @@
     }
     const hud = document.getElementById("live-anim-hud");
     if (hud) hud.classList.add("hidden");
+    const audioBtn = document.getElementById("btn-play-motion-audio");
+    if (audioBtn) audioBtn.textContent = "▶ تشغيل بالصوت والحركة";
   }
 
-  function playLiveMotionPreview(segId, motionCfg, durationSec) {
+  async function playLiveMotionPreview(segId, motionCfg, durationSec, audioOpts = null) {
     stopLiveMotionPreview();
     const imgEl = document.getElementById("stage-preview-img");
     if (!imgEl) return;
 
+    const withAudio = Boolean(audioOpts && audioOpts.withAudio);
     const dir = motionCfg?.type || state.motionTab || "zoom_in";
     const fx = Math.max(0, Math.min(1, Number(motionCfg?.x ?? 0.5)));
     const fy = Math.max(0, Math.min(1, Number(motionCfg?.y ?? 0.5)));
     const strengthPct = Math.max(5, Math.min(45, Number(motionCfg?.strength ?? state.motions.global_strength ?? 15)));
-    const durMs = Math.max(1500, Math.min(6000, Number(durationSec || 3.5) * 1000));
+    const durMs = withAudio
+      ? Math.max(400, Number(durationSec || 3.5) * 1000)
+      : Math.max(1500, Math.min(6000, Number(durationSec || 3.5) * 1000));
     const maxScale = dir === "snap_zoom"
       ? 1 + Math.min(0.85, (strengthPct / 100) * 2.2)
       : 1 + Math.min(0.6, (strengthPct / 100) * 1.6);
 
     state.liveAnimatingSegId = segId;
+    state.liveAnimWithAudio = withAudio;
+
+    const audioBtn = document.getElementById("btn-play-motion-audio");
+    if (audioBtn && withAudio) {
+      audioBtn.textContent = "■ إيقاف الصوت والحركة";
+    }
+
     const hud = document.getElementById("live-anim-hud");
     const hudTxt = document.getElementById("live-anim-label");
     if (hud && hudTxt) {
       const mMeta = MOTION_TABS.find((t) => t.id === dir);
-      hudTxt.textContent = `${mMeta ? mMeta.icon + " " + mMeta.label : dir} · ${(durMs / 1000).toFixed(1)}s`;
+      const labelPrefix = withAudio ? "🔊 " : "";
+      hudTxt.textContent = `${labelPrefix}${mMeta ? mMeta.icon + " " + mMeta.label : dir} · ${(durMs / 1000).toFixed(1)}s`;
       hud.classList.remove("hidden");
+    }
+
+    let audioClipBaseOffset = 0;
+    let audioReadyEl = null;
+
+    if (withAudio && state.project) {
+      const p = state.project;
+      const startSec = Math.max(0, Number(audioOpts?.startSec || 0));
+      const clipUrl = `/api/projects/${encodeURIComponent(p.id)}/audio-clips/${segId}`;
+      const fullUrl = `/api/projects/${encodeURIComponent(p.id)}/audio`;
+
+      const tryPlayUrl = (url, seekTo) => new Promise((resolve) => {
+        const a = new Audio(url);
+        a.preload = "auto";
+        let settled = false;
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          resolve(ok ? a : null);
+        };
+        a.onerror = () => finish(false);
+        const startPlay = () => {
+          if (seekTo > 0) {
+            try { a.currentTime = seekTo; } catch { /* ignore */ }
+          }
+          a.play().then(() => finish(true)).catch(() => finish(false));
+        };
+        a.onloadedmetadata = startPlay;
+        setTimeout(() => {
+          if (!settled) startPlay();
+        }, 350);
+      });
+
+      let played = await tryPlayUrl(clipUrl, 0);
+      if (played && state.liveAnimatingSegId === segId) {
+        audioClipBaseOffset = 0;
+        audioReadyEl = played;
+      } else if (state.liveAnimatingSegId === segId && p.audio_path) {
+        played = await tryPlayUrl(fullUrl, startSec);
+        if (played && state.liveAnimatingSegId === segId) {
+          audioClipBaseOffset = startSec;
+          audioReadyEl = played;
+        }
+      }
+      if (audioReadyEl && state.liveAnimatingSegId === segId) {
+        state.liveAnimAudio = audioReadyEl;
+      } else if (state.liveAnimatingSegId !== segId) {
+        if (played) {
+          try { played.pause(); } catch { /* ignore */ }
+        }
+        return;
+      } else if (!p.audio_path) {
+        toast("لا يوجد ملف صوت مرفوع للمشروع — تم عرض الحركة على مدة المشهد.", "info");
+      }
     }
 
     const startTs = performance.now();
@@ -2041,8 +2206,13 @@
     const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
 
     const tick = (now) => {
-      const elapsed = now - startTs;
-      const p = Math.min(1, elapsed / durMs);
+      if (state.liveAnimatingSegId !== segId) return;
+      let elapsed = now - startTs;
+      if (audioReadyEl && !audioReadyEl.paused && Number.isFinite(audioReadyEl.currentTime)) {
+        const audioElapsedMs = (audioReadyEl.currentTime - audioClipBaseOffset) * 1000;
+        if (audioElapsedMs >= 0) elapsed = audioElapsedMs;
+      }
+      const p = Math.min(1, Math.max(0, elapsed / durMs));
       let s = 1;
       let tx = 0;
       let ty = 0;
@@ -2077,19 +2247,11 @@
 
       imgEl.style.transform = `translate3d(${tx.toFixed(2)}%, ${ty.toFixed(2)}%, 0) scale(${s.toFixed(4)})`;
 
-      if (p < 1 && state.liveAnimatingSegId === segId) {
+      const audioEnded = audioReadyEl && audioReadyEl.ended;
+      if (p < 1 && !audioEnded && state.liveAnimatingSegId === segId) {
         state.liveAnimRaf = requestAnimationFrame(tick);
       } else {
-        state.liveAnimRaf = null;
-        state.liveAnimatingSegId = null;
-        setTimeout(() => {
-          const curImg = document.getElementById("stage-preview-img");
-          if (curImg && !state.liveAnimatingSegId) {
-            curImg.style.transform = "none";
-          }
-          const h = document.getElementById("live-anim-hud");
-          if (h && !state.liveAnimatingSegId) h.classList.add("hidden");
-        }, 450);
+        stopLiveMotionPreview();
       }
     };
 
@@ -2151,6 +2313,7 @@
     const currTabIdx = getTabIndex(state.motionTab);
     const hasNextTab = currTabIdx < MOTION_TABS.length - 1;
     const animatedCount = allImages.filter((it) => Boolean(assignments[String(it.segment_id)]?.type)).length;
+    const capLines = currItem ? getMotionSceneCaptionLines(currItem.segment_id) : { arLine: "", origLine: "" };
 
     outlet.innerHTML = `
       <div class="section-header">
@@ -2163,6 +2326,13 @@
           <button class="btn btn-primary btn-lg" id="btn-motion-export">متابعة إلى المؤثرات الصوتية ←</button>
         </div>
       </div>
+
+      ${currItem && (capLines.arLine || capLines.origLine) ? `
+        <div class="motion-scene-caption" id="motion-scene-caption">
+          ${capLines.arLine ? `<div class="motion-caption-ar" dir="rtl">${esc(capLines.arLine)}</div>` : ""}
+          ${capLines.origLine ? `<div class="motion-caption-orig" dir="auto">${esc(capLines.origLine)}</div>` : ""}
+        </div>
+      ` : `<div class="motion-scene-caption hidden" id="motion-scene-caption"></div>`}
 
       <div class="motion-toolbar">
         <div class="segmented-tabs" role="tablist">${tabsHtml}</div>
@@ -2192,7 +2362,8 @@
           </div>
 
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <button class="btn btn-sm btn-primary" id="btn-animate-scene-now">▶ تحريك المشهد</button>
+            <button class="btn btn-sm btn-primary" id="btn-play-motion-audio" title="تشغيل صوت الراوي مع حركة المشهد معاً">▶ تشغيل بالصوت والحركة</button>
+            <button class="btn btn-sm" id="btn-animate-scene-now">▶ تحريك المشهد</button>
             <button class="btn btn-sm" id="btn-snap-zoom-now" title="تطبيق حركة خاطفة سريعة على النقطة المحددة">⚡ حركة خاطفة</button>
             ${currAssign ? `
               <label style="display:flex;align-items:center;gap:6px;font-size:13px">
@@ -2351,6 +2522,40 @@
       document.getElementById("btn-prev-img").onclick = goPrev;
       document.getElementById("btn-next-img").onclick = goNext;
 
+      const playAudioMotionBtn = document.getElementById("btn-play-motion-audio");
+      if (playAudioMotionBtn) {
+        playAudioMotionBtn.onclick = async () => {
+          if (state.liveAnimatingSegId === currItem.segment_id && state.liveAnimWithAudio) {
+            stopLiveMotionPreview();
+            return;
+          }
+          const dVal = Number(durSlider?.value || defaultDur);
+          if (!assignments[sidKey]) {
+            assignments[sidKey] = {
+              type: state.motionTab || "zoom_in",
+              x: 0.5,
+              y: 0.5,
+              strength: globalStrength,
+              ease: true,
+              duration: dVal,
+            };
+            state.motions.assignments = assignments;
+            await saveMotionsNow();
+            render();
+          }
+          const sceneSeg = (state.cuts?.segments || []).find((s) => Number(s.id) === Number(currItem.segment_id));
+          const startSec = Number(currItem.start ?? sceneSeg?.start ?? 0);
+          const endSec = Number(currItem.end ?? sceneSeg?.end ?? (startSec + Number(currItem.duration || dVal)));
+          const sceneDur = Math.max(0.4, Number(currItem.duration || (endSec - startSec) || dVal));
+          playLiveMotionPreview(currItem.segment_id, assignments[sidKey], sceneDur, {
+            withAudio: true,
+            startSec,
+            endSec,
+            durationSec: sceneDur,
+          });
+        };
+      }
+
       const animateNowBtn = document.getElementById("btn-animate-scene-now");
       if (animateNowBtn) {
         animateNowBtn.onclick = async () => {
@@ -2371,6 +2576,8 @@
           playLiveMotionPreview(currItem.segment_id, assignments[sidKey], dVal);
         };
       }
+
+      ensureMotionTranslations();
 
       const snapZoomBtn = document.getElementById("btn-snap-zoom-now");
       if (snapZoomBtn) {

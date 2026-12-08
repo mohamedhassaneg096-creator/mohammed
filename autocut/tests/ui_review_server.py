@@ -26,10 +26,12 @@ from app.project import (
     load_cuts,
     load_motions,
     load_project,
+    load_scene_translations,
     load_transcript,
     save_cuts,
     save_motions,
     save_project,
+    save_scene_translations,
     save_transcript,
 )
 from app.render import export_single_scene_with_audio, export_timeline_video, slice_audio_into_clips
@@ -319,6 +321,7 @@ def make_handler(projects_root: Path):
                     tl = build_timeline(cuts, scenes_map, fps=int(meta["settings"]["fps"]), overrides=meta.get("overrides") or {}) if cuts else None
                     has_out = (get_project_dir(pid, projects_root) / "output" / "final.mp4").exists()
                     sfx_plan = load_sfx_plan(pid, projects_root=projects_root)
+                    scene_translations = load_scene_translations(pid, projects_root=projects_root)
                     self._send_json(200, {
                         "ok": True,
                         "project": meta,
@@ -326,6 +329,7 @@ def make_handler(projects_root: Path):
                         "timeline": tl,
                         "motions": motions,
                         "sfx_plan": sfx_plan,
+                        "scene_translations": scene_translations,
                         "transcript": transcript,
                         "audio_clips": meta.get("audio_clips") or [],
                         "has_transcript": transcript is not None,
@@ -520,6 +524,30 @@ def make_handler(projects_root: Path):
                     meta = load_project(pid, projects_root)
                     tl = build_timeline(cuts, (meta.get("scenes_scan") or {}).get("scenes") or {}, fps=int(meta["settings"]["fps"]))
                     self._send_json(200, {"ok": True, "cuts": cuts, "timeline": tl})
+                    return
+
+                if len(parts) == 2 and parts[1] == "translate-scenes":
+                    import hashlib
+                    cuts = load_cuts(pid, projects_root) or {}
+                    demo_en = {
+                        "1": "In the heart of Andalusia, the story of a radiant civilization began",
+                        "2": "Cordoba was a center of science, architecture, and the arts",
+                        "3": "And water flowed through the gardens of the Alhambra Palace",
+                        "4": "Libraries and schools flourished in every city",
+                        "5": "And the legacy of that era remained timeless until today",
+                    }
+                    items = {}
+                    for seg in (cuts.get("segments") or []):
+                        sid = str(seg.get("id"))
+                        src = str(seg.get("text") or seg.get("matched_text") or "").strip()
+                        items[sid] = {
+                            "source_hash": hashlib.sha1(src.encode("utf-8")).hexdigest()[:16],
+                            "source": src,
+                            "ar": src,
+                            "en": demo_en.get(sid, f"Scene {sid} English translation"),
+                        }
+                    save_scene_translations(pid, {"items": items}, projects_root=projects_root)
+                    self._send_json(200, {"ok": True, "scene_translations": {"items": items}})
                     return
 
                 if len(parts) == 2 and parts[1] == "sfx-ai-suggest":

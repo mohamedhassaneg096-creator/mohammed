@@ -266,6 +266,70 @@ async function startServer() {
     }
   });
 
+  app.post('/api/motion/translate-scenes', async (req, res) => {
+    const apiKey = resolveApiKey(req.body?.apiKey);
+    const model = cleanModel(req.body?.model);
+    const scenes = Array.isArray(req.body?.scenes) ? req.body.scenes.slice(0, 60) : [];
+
+    if (!scenes.length) {
+      res.json({ ok: true, translations: {} });
+      return;
+    }
+    if (!apiKey) {
+      res.status(400).json({ ok: false, error: 'لا يوجد مفتاح API متاح لترجمة نصوص المشاهد.' });
+      return;
+    }
+
+    try {
+      const ai = makeAiClient(apiKey);
+      const compact = scenes.map((s: { id?: number | string; text?: string }) => ({
+        id: String(s.id ?? ''),
+        text: String(s.text || '').trim(),
+      }));
+      const resp = await ai.models.generateContent({
+        model,
+        contents: JSON.stringify(compact),
+        config: {
+          systemInstruction: [
+            'أنت مترجم نصوص مشاهد فيديو. لكل مشهد، أعد JSON فقط بالشكل المطلوب:',
+            '- الحقل ar: يجب أن يكون دائماً باللغة العربية الواضحة السليمة ويترجم بدقة ما قيل في المشهد.',
+            '- الحقل en: إذا كان النص الأصلي بلغة غير العربية (مثل الإنجليزية أو غيرها) أعده بالإنجليزية أو بنصه الأصلي الواضح، وإذا كان النص الأصلي بالعربية فترجمه إلى الإنجليزية بدقة.',
+            '- لا تضف أي شرح أو علامات إضافية، فقط النص المترجم.',
+          ].join('\n'),
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING },
+                ar: { type: Type.STRING },
+                en: { type: Type.STRING },
+              },
+              required: ['id', 'ar', 'en'],
+            },
+          },
+        },
+      });
+      const translations: Record<string, { ar: string; en: string }> = {};
+      const parsed = JSON.parse(resp.text || '[]');
+      if (Array.isArray(parsed)) {
+        for (const row of parsed) {
+          if (row?.id != null) {
+            translations[String(row.id)] = {
+              ar: String(row.ar || '').trim(),
+              en: String(row.en || '').trim(),
+            };
+          }
+        }
+      }
+      res.json({ ok: true, translations });
+    } catch (err) {
+      const mapped = mapAiErrorMessage(err);
+      res.status(mapped.status).json({ ok: false, error: mapped.message });
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer } = await import('vite');
     const vite = await createServer({
