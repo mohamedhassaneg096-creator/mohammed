@@ -19,6 +19,11 @@ import {
   startWebAudioSfxMix,
 } from '../utils/sfxAudioEngine';
 import {
+  aiAutoPlanWithFallback,
+  suggestSfxNamesWithFallback,
+  testAiConnectionWithFallback,
+} from '../utils/aiClient';
+import {
   addSfxBatchFiles,
   clampSfxPlan,
   deleteSfxItemIDB,
@@ -330,13 +335,11 @@ export const SfxStage: React.FC<SfxStageProps> = ({
     setAiBusy(true);
     setAiStatusMsg(null);
     try {
-      const resp = await fetch('/api/sfx/test-connection', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey: aiSettings.apiKey, model: aiSettings.model }),
+      const data = await testAiConnectionWithFallback({
+        apiKey: aiSettings.apiKey,
+        model: aiSettings.model,
       });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
+      if (!data.ok) {
         const next = { ...aiSettings, connected: false };
         setAiSettings(next);
         saveSfxAiSettings(next);
@@ -348,7 +351,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
         setAiStatusMsg({ ok: true, text: data.message || 'تم الاتصال بنجاح ✓' });
       }
     } catch {
-      setAiStatusMsg({ ok: false, text: 'تعذر الوصول للخادم المحلي لاختبار الاتصال.' });
+      setAiStatusMsg({ ok: false, text: 'تعذر الوصول للخدمة لاختبار الاتصال.' });
     } finally {
       setAiBusy(false);
     }
@@ -359,17 +362,12 @@ export const SfxStage: React.FC<SfxStageProps> = ({
     setAiBusy(true);
     setAiStatusMsg(null);
     try {
-      const resp = await fetch('/api/sfx/suggest-names', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apiKey: aiSettings.apiKey,
-          model: aiSettings.model,
-          items: pageItems.map((it) => ({ id: it.id, filename: it.filename, name: it.name })),
-        }),
+      const data = await suggestSfxNamesWithFallback({
+        apiKey: aiSettings.apiKey,
+        model: aiSettings.model,
+        items: pageItems.map((it) => ({ id: it.id, filename: it.filename, name: it.name })),
       });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
+      if (!data.ok) {
         setAiStatusMsg({ ok: false, text: data.error || 'تعذر اقتراح الأسماء.' });
         return;
       }
@@ -394,20 +392,15 @@ export const SfxStage: React.FC<SfxStageProps> = ({
     setAiWarnings([]);
     setAiStatusMsg(null);
     try {
-      const resp = await fetch('/api/sfx/ai-plan', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apiKey: aiSettings.apiKey,
-          model: aiSettings.model,
-          audioDuration: totalDur,
-          maxSfxPct: sfxPlan.maxSfxPct,
-          segments: segments.map((s) => ({ id: s.id, start: s.start, end: s.end, text: s.text })),
-          libraryItems: library.slice(0, 350).map((it) => ({ id: it.id, name: it.name, duration: it.duration })),
-        }),
+      const data = await aiAutoPlanWithFallback({
+        apiKey: aiSettings.apiKey,
+        model: aiSettings.model,
+        audioDuration: totalDur,
+        maxSfxPct: sfxPlan.maxSfxPct,
+        segments: segments.map((s) => ({ id: s.id, start: s.start, end: s.end, text: s.text })),
+        libraryItems: library.slice(0, 350).map((it) => ({ id: it.id, name: it.name, duration: it.duration })),
       });
-      const data = await resp.json();
-      if (!resp.ok || !data.ok) {
+      if (!data.ok) {
         setAiStatusMsg({ ok: false, text: data.error || 'تعذر توزيع المؤثرات.' });
         return;
       }
@@ -432,20 +425,20 @@ export const SfxStage: React.FC<SfxStageProps> = ({
     <div className="space-y-5">
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div>
-          <h1 className="text-2xl font-bold">
+          <h1 className="text-xl sm:text-2xl font-bold">
             5. استوديو المؤثرات الصوتية ({sfxPlan.placements.length} مؤثر على الخط الزمني)
           </h1>
           <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
             معاينة كاملة مع صوت الراوي والمؤثرات قبل الرندر، وتايم لاين متعدد المسارات مع خفض تلقائي لحماية وضوح الصوت.
           </p>
         </div>
-        <div className="flex items-center gap-2.5 flex-wrap">
+        <div className="flex items-center gap-2.5 flex-wrap w-full sm:w-auto">
           <button
             onClick={() => {
               stopPlayback();
               onBackMotion();
             }}
-            className="px-4 py-2 rounded-xl border text-sm font-medium cursor-pointer"
+            className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-4 py-2.5 sm:py-2 rounded-xl border text-sm font-medium cursor-pointer"
             style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
           >
             → تعديل الحركات
@@ -455,7 +448,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
               stopPlayback();
               onProceedExport();
             }}
-            className="px-6 py-2.5 rounded-xl font-semibold cursor-pointer"
+            className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-6 py-2.5 rounded-xl font-semibold cursor-pointer"
             style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
           >
             المتابعة إلى الرندر والتصدير ←
@@ -517,10 +510,10 @@ export const SfxStage: React.FC<SfxStageProps> = ({
             <div className="flex items-center gap-2 flex-wrap">
               <button
                 onClick={() => (isPlaying ? stopPlayback() : startPlayback(playheadSec))}
-                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[44px] sm:min-h-0 px-4 py-2 sm:px-3.5 sm:py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
               >
-                {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                {isPlaying ? <Pause className="w-4 h-4 sm:w-3.5 sm:h-3.5" /> : <Play className="w-4 h-4 sm:w-3.5 sm:h-3.5" />}
                 {isPlaying ? 'إيقاف مؤقت' : 'تشغيل المعاينة'}
               </button>
               <button
@@ -528,9 +521,9 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                   stopPlayback();
                   setPlayheadSec(0);
                 }}
-                className="px-3 py-1.5 rounded-lg border border-white/15 bg-white/5 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-3 sm:py-1.5 rounded-lg border border-white/15 bg-white/5 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
               >
-                <Square className="w-3 h-3" />
+                <Square className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                 من البداية
               </button>
               <span className="font-mono text-xs tabular-nums text-slate-300">
@@ -540,9 +533,9 @@ export const SfxStage: React.FC<SfxStageProps> = ({
 
             <button
               onClick={toggleFullscreen}
-              className="px-3 py-1.5 rounded-lg border border-white/15 bg-white/10 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-3 sm:py-1.5 rounded-lg border border-white/15 bg-white/10 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
-              {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              {isFullscreen ? <Minimize2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" /> : <Maximize2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />}
               {isFullscreen ? 'خروج من ملء الشاشة' : 'ملء الشاشة'}
             </button>
           </div>
@@ -787,13 +780,14 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                       window.addEventListener('pointermove', onMove);
                       window.addEventListener('pointerup', onUp);
                     }}
-                    className="absolute top-1 bottom-1 rounded-md border-2 px-2 flex items-center justify-between gap-2 text-[11px] font-semibold cursor-grab active:cursor-grabbing overflow-hidden whitespace-nowrap"
+                    className="absolute top-1 bottom-1 rounded-md border-2 px-2 flex items-center justify-between gap-2 text-[11px] font-semibold cursor-grab active:cursor-grabbing overflow-hidden whitespace-nowrap touch-none"
                     style={{
                       left: `${((pl.timeSec / totalDur) * 100).toFixed(3)}%`,
-                      width: `${Math.max(3.5, (dur / totalDur) * 100).toFixed(3)}%`,
+                      width: `${Math.max(4.5, (dur / totalDur) * 100).toFixed(3)}%`,
                       background: 'rgba(108,155,255,0.2)',
                       borderColor: selected ? '#4C8DFF' : 'var(--accent)',
                       boxShadow: selected ? '0 0 0 2px rgba(76,141,255,0.35)' : undefined,
+                      touchAction: 'none',
                     }}
                   >
                     <span className="truncate">🔊 {pl.sfxName}</span>
@@ -817,7 +811,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                 <span style={{ color: 'var(--text-muted)' }}>({selectedPlacement.reason})</span>
               )}
             </div>
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
               <button
                 onClick={() =>
                   setSfxPlan((prev) => ({
@@ -829,7 +823,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                     ),
                   }))
                 }
-                className="px-2.5 py-1 rounded-lg border cursor-pointer"
+                className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-2.5 sm:py-1 rounded-lg border cursor-pointer"
                 style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
               >
                 -0.25ث
@@ -845,13 +839,13 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                     ),
                   }))
                 }
-                className="px-2.5 py-1 rounded-lg border cursor-pointer"
+                className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-2.5 sm:py-1 rounded-lg border cursor-pointer"
                 style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
               >
                 +0.25ث
               </button>
-              <label className="flex items-center gap-2">
-                <span>صوت المؤثر:</span>
+              <label className="flex items-center gap-2 flex-1 sm:flex-initial min-w-[180px]">
+                <span className="shrink-0">صوت المؤثر:</span>
                 <input
                   type="range"
                   min={1}
@@ -868,6 +862,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                       })
                     );
                   }}
+                  className="flex-1"
                 />
                 <span className="font-mono tabular-nums">{selectedPlacement.volumePct}%</span>
               </label>
@@ -879,7 +874,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                   }));
                   setSelectedPlacementId(null);
                 }}
-                className="px-2.5 py-1 rounded-lg border text-red-400 cursor-pointer inline-flex items-center gap-1"
+                className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-2.5 sm:py-1 rounded-lg border text-red-400 cursor-pointer inline-flex items-center gap-1"
                 style={{ borderColor: 'var(--danger-text)' }}
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -909,22 +904,22 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                 أضف دفعات كبيرة من الملفات دفعة واحدة (حتى 1,000–2,000 مؤثر)، وعدّل الاسم أو اسمع الصوت قبل إضافته.
               </p>
             </div>
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
               <label
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-3.5 py-2 sm:px-3 sm:py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                 style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
               >
-                <Upload className="w-3.5 h-3.5" />
+                <Upload className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 + إضافة دفعة ملفات
                 <input type="file" accept="audio/*" multiple className="hidden" onChange={handleBatchUpload} />
               </label>
               <button
                 disabled={aiBusy || !pageItems.length}
                 onClick={handleAiSuggestNames}
-                className="px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-3.5 py-2 sm:px-3 sm:py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
               >
-                <Sparkles className="w-3.5 h-3.5" />
+                <Sparkles className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 اقتراح أسماء بالـ AI
               </button>
             </div>
@@ -937,7 +932,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
           )}
 
           <div className="relative">
-            <Search className="w-4 h-4 absolute right-3 top-2.5 opacity-60" />
+            <Search className="w-4 h-4 absolute right-3 top-3.5 sm:top-2.5 opacity-60" />
             <input
               type="text"
               value={libSearch}
@@ -946,7 +941,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                 setLibPage(0);
               }}
               placeholder="ابحث باسم المؤثر (رعد، موج، إنذار...)"
-              className="w-full pr-9 pl-3 py-2 rounded-lg border text-xs"
+              className="w-full min-h-[44px] sm:min-h-0 pr-9 pl-3 py-2 rounded-lg border text-sm sm:text-xs"
               style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
             />
           </div>
@@ -956,7 +951,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
               pageItems.map((it) => (
                 <div
                   key={it.id}
-                  className="p-2 rounded-xl border flex items-center justify-between gap-2 flex-wrap"
+                  className="p-2.5 sm:p-2 rounded-xl border flex items-center justify-between gap-2 flex-wrap"
                   style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
                 >
                   <input
@@ -976,7 +971,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                       }
                     }}
                     title={`الملف الأصلي: ${it.filename}`}
-                    className="flex-1 min-w-[140px] px-2.5 py-1 rounded-md border text-xs font-semibold"
+                    className="flex-1 min-w-[140px] min-h-[42px] sm:min-h-0 px-2.5 py-1.5 sm:py-1 rounded-md border text-sm sm:text-xs font-semibold"
                     style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                   />
                   <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
@@ -984,7 +979,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                   </span>
                   <button
                     onClick={() => handleAudition(it)}
-                    className="px-2 py-1 rounded-md border text-xs cursor-pointer"
+                    className="min-h-[42px] min-w-[42px] sm:min-h-0 sm:min-w-0 px-3 py-1.5 sm:px-2 sm:py-1 rounded-md border text-xs cursor-pointer"
                     style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                     title="استماع للمؤثر"
                   >
@@ -992,10 +987,10 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                   </button>
                   <button
                     onClick={() => handleInsertAtPlayhead(it)}
-                    className="px-2.5 py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    className="min-h-[42px] sm:min-h-0 px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                     style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
                   >
-                    <Plus className="w-3 h-3" />
+                    <Plus className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                     عند {fmtSec(playheadSec)}
                   </button>
                   <button
@@ -1007,7 +1002,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                         placements: prev.placements.filter((pl) => pl.sfxId !== it.id),
                       }));
                     }}
-                    className="px-2 py-1 rounded-md text-xs text-red-400 cursor-pointer"
+                    className="min-h-[42px] min-w-[42px] sm:min-h-0 sm:min-w-0 px-2.5 py-1.5 sm:px-2 sm:py-1 rounded-md text-xs text-red-400 cursor-pointer"
                     title="حذف من المكتبة"
                   >
                     ✕
@@ -1078,7 +1073,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                   saveSfxAiSettings(next);
                 }}
                 placeholder="أدخل مفتاح Gemini API (أو اتركه فارغاً لاستخدام مفتاح الخادم)"
-                className="w-full px-3 py-2 rounded-lg border"
+                className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg border text-sm sm:text-xs"
                 style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
               />
             </div>
@@ -1093,7 +1088,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                   setAiSettings(next);
                   saveSfxAiSettings(next);
                 }}
-                className="w-full px-3 py-2 rounded-lg border"
+                className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg border text-sm sm:text-xs"
                 style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
               >
                 <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (مجاني — متوازن)</option>
@@ -1105,7 +1100,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
               <button
                 disabled={aiBusy}
                 onClick={handleTestAiConnection}
-                className="px-3.5 py-2 rounded-lg border font-semibold cursor-pointer disabled:opacity-50"
+                className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-3.5 py-2 rounded-lg border font-semibold cursor-pointer disabled:opacity-50"
                 style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
               >
                 اختبار اتصال
@@ -1113,10 +1108,10 @@ export const SfxStage: React.FC<SfxStageProps> = ({
               <button
                 disabled={aiBusy}
                 onClick={handleAiAutoPlan}
-                className="px-4 py-2 rounded-lg font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-4 py-2 rounded-lg font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
               >
-                <Sparkles className="w-3.5 h-3.5" />
+                <Sparkles className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 {aiBusy ? 'جاري التنفيذ...' : 'توزيع المؤثرات بالـ AI'}
               </button>
             </div>

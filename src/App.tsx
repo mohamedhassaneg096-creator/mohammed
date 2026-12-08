@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { SfxStage } from './components/SfxStage';
+import { translateSingleSceneAi } from './utils/aiClient';
 import { decodeAudioFileToBuffer, encodeAudioBufferSliceToWav } from './utils/audioSlice';
 import { loadWorkspaceIDB, saveWorkspaceIDB } from './utils/idbStorage';
 import { computeSfxGainLinear } from './utils/sfxAudioEngine';
@@ -291,10 +292,11 @@ export default function App() {
   // Modals & PWA state
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [showAndroidGuide, setShowAndroidGuide] = useState(false);
   const [savedLabel, setSavedLabel] = useState('تم الحفظ ✓');
   const idbHydratedRef = useRef(false);
 
-  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const { isInstallable, isInstalled, isIOS, isAndroid, install } = usePWAInstall();
   const isOnline = useOnlineStatus();
 
   // Hydrate workspace from IndexedDB on load
@@ -411,33 +413,27 @@ export default function App() {
           continue;
         }
 
-        const res = await fetch('/api/motion/translate-scenes', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            apiKey: aiCfg.apiKey || undefined,
-            model: aiCfg.model || undefined,
-            scenes: [{ id: seg.id, text: src }],
-          }),
+        const res = await translateSingleSceneAi({
+          apiKey: aiCfg.apiKey || undefined,
+          model: aiCfg.model || undefined,
+          id: seg.id,
+          text: src,
         });
-        const data = await res.json().catch(() => null);
-        if (!res.ok || !data?.ok) {
+        if (!res.ok) {
           setTranslationMsg({
             ok: false,
-            text: data?.error || 'تعذر ترجمة المشهد عبر الذكاء الاصطناعي.',
+            text: res.error || 'تعذر ترجمة المشهد عبر الذكاء الاصطناعي.',
           });
           return;
         }
 
-        const itemsMap = data.translations || data.items || {};
-        const item = itemsMap[String(seg.id)] || itemsMap[seg.id];
-        if (item && (item.ar || item.en)) {
+        if (res.ar) {
           translatedCount += 1;
           setSceneTranslations((prev) => ({
             ...prev,
             [seg.id]: {
               source: src,
-              ar: String(item.ar || src).trim(),
+              ar: String(res.ar || src).trim(),
               en: src,
             },
           }));
@@ -944,12 +940,12 @@ export default function App() {
     >
       {/* Top Bar */}
       <header
-        className="sticky top-0 z-30 min-h-15 px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-3 border-b"
+        className="sticky top-0 z-30 min-h-14 px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2.5 border-b"
         style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
       >
-        <div className="flex items-center gap-2.5 whitespace-nowrap">
+        <div className="flex items-center gap-2 whitespace-nowrap">
           <span
-            className="w-8 h-8 rounded-lg flex items-center justify-center border"
+            className="w-9 h-9 sm:w-8 sm:h-8 rounded-lg flex items-center justify-center border"
             style={{
               background: 'rgba(108,155,255,0.14)',
               borderColor: 'var(--border)',
@@ -958,7 +954,7 @@ export default function App() {
           >
             <Film className="w-4 h-4" />
           </span>
-          <span className="text-lg font-bold">أوتوكَت · AutoCut</span>
+          <span className="text-base sm:text-lg font-bold">أوتوكَت · AutoCut</span>
           <span
             className="text-xs font-mono px-2 py-0.5 rounded border"
             style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
@@ -983,24 +979,34 @@ export default function App() {
           )}
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto justify-between sm:justify-end">
           {!isInstalled && isInstallable && (
             <button
               onClick={install}
-              className="px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-3 sm:py-1.5 rounded-lg text-xs sm:text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
             >
-              <Smartphone className="w-3.5 h-3.5" />
+              <Smartphone className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               تثبيت التطبيق
+            </button>
+          )}
+          {!isInstalled && !isInstallable && isAndroid && (
+            <button
+              onClick={() => setShowAndroidGuide(true)}
+              className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-3 sm:py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+            >
+              <Smartphone className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              تثبيت على الأندرويد
             </button>
           )}
           {!isInstalled && !isInstallable && isIOS && (
             <button
               onClick={() => setShowIOSGuide(true)}
-              className="px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-3 sm:py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
             >
-              <Smartphone className="w-3.5 h-3.5" />
+              <Smartphone className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               تثبيت على الآيفون
             </button>
           )}
@@ -1017,7 +1023,7 @@ export default function App() {
                 <button
                   key={t.id}
                   onClick={() => selectTheme(t.id)}
-                  className="px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors"
+                  className="min-h-[40px] sm:min-h-0 px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors"
                   style={{
                     background: active ? 'var(--accent-btn)' : 'transparent',
                     color: active ? 'var(--on-accent)' : 'var(--text-muted)',
@@ -1040,7 +1046,7 @@ export default function App() {
 
       {/* Stepper */}
       <nav
-        className="px-6 py-2.5 border-b overflow-x-auto"
+        className="px-3 sm:px-6 py-2.5 border-b overflow-x-auto smooth-scroll-x"
         style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
       >
         <div className="max-w-7xl mx-auto flex items-center gap-2">
@@ -1054,7 +1060,7 @@ export default function App() {
                     stopLivePreview();
                     setStage(st.id);
                   }}
-                  className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-sm font-medium border transition-colors cursor-pointer whitespace-nowrap"
+                  className="min-h-[44px] sm:min-h-0 inline-flex items-center gap-2 px-4 py-2 sm:px-3.5 sm:py-1.5 rounded-xl sm:rounded-lg text-sm font-medium border transition-colors cursor-pointer whitespace-nowrap"
                   style={{
                     background: active ? 'rgba(108,155,255,0.14)' : 'transparent',
                     borderColor: active ? 'var(--border)' : 'transparent',
@@ -1062,7 +1068,7 @@ export default function App() {
                   }}
                 >
                   <span
-                    className="w-5 h-5 rounded text-xs font-bold inline-flex items-center justify-center tabular-nums"
+                    className="w-6 h-6 sm:w-5 sm:h-5 rounded text-xs font-bold inline-flex items-center justify-center tabular-nums"
                     style={{
                       background: active ? 'var(--accent-btn)' : done ? 'rgba(87,211,155,0.16)' : 'var(--bg-raised)',
                       color: active ? 'var(--on-accent)' : done ? 'var(--success-text)' : 'var(--text-muted)',
@@ -1082,35 +1088,35 @@ export default function App() {
       </nav>
 
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-7xl mx-auto p-6">
+      <main className="flex-1 w-full max-w-7xl mx-auto p-3 sm:p-6">
         {/* Windows Local Package Banner + Download ZIP Button */}
         <div
-          className="mb-5 px-4 py-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 text-xs"
+          className="mb-5 px-3.5 sm:px-4 py-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 text-xs"
           style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
         >
           <div className="flex items-center gap-2.5">
             <Terminal className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
             <div>
               <div className="font-semibold text-sm">
-                تشغيل AutoCut v{APP_VERSION} محلياً على جهازك (Windows 10/11 + تطبيق ويب PWA — مجاني 100%)
+                تشغيل AutoCut v{APP_VERSION} محلياً على جهازك (Windows 10/11 + تطبيق موبايل PWA — مجاني 100%)
               </div>
               <div className="mt-0.5" style={{ color: 'var(--text-muted)' }}>
                 تفريغ خارجي <span dir="ltr" className="font-mono">Vibe</span> (<span dir="ltr" className="font-mono">JSON / SRT / VTT</span>) + قص الصوت فوراً + تصدير هادئ بنمط «خفيف» للمشاريع الطويلة (45–60 دقيقة).
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto flex-wrap">
             <button
               onClick={() => setShowInstallModal(true)}
-              className="px-3 py-2 rounded-lg border text-xs font-semibold cursor-pointer"
+              className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-3.5 py-2 rounded-lg border text-xs font-semibold cursor-pointer"
               style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
             >
               خطوات التثبيت والربط
             </button>
             <a
-              href="/autocut-windows.zip"
+              href="./autocut-windows.zip"
               download="autocut-windows.zip"
-              className="px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
+              className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
               style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
             >
               <Download className="w-3.5 h-3.5" />
@@ -1175,14 +1181,14 @@ export default function App() {
           <div>
             <div className="flex items-center justify-between gap-4 mb-4 flex-wrap">
               <div>
-                <h1 className="text-2xl font-bold">مشروع جديد</h1>
+                <h1 className="text-xl sm:text-2xl font-bold">مشروع جديد</h1>
                 <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
                   رتّب المواد الأربع هنا، أو ارفع ملف الصوت الحقيقي لقص المقاطع فوراً بنمط تشغيل هادئ.
                 </p>
               </div>
               <button
                 onClick={() => setStage('cuts')}
-                className="px-4 py-2 rounded-xl border text-xs font-semibold cursor-pointer"
+                className="min-h-[44px] sm:min-h-0 w-full sm:w-auto px-4 py-2.5 sm:py-2 rounded-xl border text-xs font-semibold cursor-pointer"
                 style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
               >
                 فتح شاشة التفريغ وقص الصوت
@@ -1199,7 +1205,7 @@ export default function App() {
                 <input
                   value={projectName}
                   onChange={(e) => setProjectName(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border text-sm"
+                  className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg border text-base sm:text-sm"
                   style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
                 />
               </div>
@@ -1208,7 +1214,7 @@ export default function App() {
                 className="p-4 rounded-xl border flex flex-col justify-between gap-2"
                 style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2 text-xs font-bold">
                     <Cpu className="w-4 h-4" style={{ color: 'var(--accent)' }} />
                     وضع استهلاك الموارد (للفيديوهات 45–60 دقيقة)
@@ -1223,7 +1229,7 @@ export default function App() {
                         <button
                           key={m.id}
                           onClick={() => setResourceMode(m.id)}
-                          className="px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors"
+                          className="min-h-[40px] sm:min-h-0 px-3.5 py-1.5 sm:px-2.5 sm:py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors"
                           style={{
                             background: active ? 'var(--accent-btn)' : 'transparent',
                             color: active ? 'var(--on-accent)' : 'var(--text-muted)',
@@ -1245,7 +1251,7 @@ export default function App() {
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* 1. Audio (with real local file upload for WAV slicing) */}
               <section
-                className="p-5 rounded-xl border space-y-3"
+                className="p-4 sm:p-5 rounded-xl border space-y-3"
                 style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
               >
                 <div className="flex items-center justify-between">
@@ -1276,10 +1282,10 @@ export default function App() {
                   />
                   <button
                     onClick={() => audioInputRef.current?.click()}
-                    className="px-3 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[44px] sm:min-h-0 w-full sm:w-auto justify-center px-3.5 py-2 sm:px-3 sm:py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                     style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                   >
-                    <Upload className="w-3.5 h-3.5" />
+                    <Upload className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                     اختيار ملف صوت
                   </button>
                 </div>
@@ -1390,12 +1396,12 @@ export default function App() {
               </span>
             </div>
 
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-3 flex-wrap">
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 flex-wrap w-full sm:w-auto">
                 <button
                   disabled={jobActive}
                   onClick={() => runStage1AudioSlice('cuts')}
-                  className="px-6 py-2.5 rounded-xl font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                  className="min-h-[48px] sm:min-h-0 w-full sm:w-auto justify-center px-6 py-3 sm:py-2.5 rounded-xl font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
                   style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
                 >
                   <Scissors className="w-4 h-4" />
@@ -1407,7 +1413,7 @@ export default function App() {
               </div>
               <button
                 onClick={() => setStage('motion')}
-                className="px-4 py-2 rounded-xl border text-xs font-semibold cursor-pointer"
+                className="min-h-[44px] sm:min-h-0 w-full sm:w-auto px-4 py-2.5 sm:py-2 rounded-xl border text-xs font-semibold cursor-pointer"
                 style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
               >
                 الانتقال الحر إلى حركات الصور
@@ -1421,16 +1427,16 @@ export default function App() {
           <div className="space-y-5">
             <div className="flex items-center justify-between gap-4 flex-wrap">
               <div>
-                <h1 className="text-2xl font-bold">2. التفريغ وقص الصوت الفوري (المرحلة 1/2)</h1>
+                <h1 className="text-xl sm:text-2xl font-bold">2. التفريغ وقص الصوت الفوري (المرحلة 1/2)</h1>
                 <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
                   قص مقاطع الصوت يبدأ فوراً ومستقل تماماً عن رندر الفيديو، مع شريط مقاطع أفقي للتشغيل والمعاينة.
                 </p>
               </div>
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
                 <button
                   disabled={jobActive}
                   onClick={() => runStage1AudioSlice()}
-                  className="px-4 py-2.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-4 py-2.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                   style={{ background: 'var(--bg-surface)', borderColor: 'var(--accent)', color: 'var(--accent)' }}
                 >
                   <Scissors className="w-3.5 h-3.5" />
@@ -1438,7 +1444,7 @@ export default function App() {
                 </button>
                 <button
                   onClick={() => setStage('scenes')}
-                  className="px-5 py-2.5 rounded-xl font-semibold cursor-pointer"
+                  className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-5 py-2.5 rounded-xl font-semibold cursor-pointer"
                   style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
                 >
                   حفظ ومتابعة
@@ -1448,7 +1454,7 @@ export default function App() {
 
             {/* CapCut-style Horizontal Audio Track Card */}
             <div
-              className="p-4 rounded-2xl border space-y-3"
+              className="p-3.5 sm:p-4 rounded-2xl border space-y-3"
               style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
             >
               <div className="flex items-center justify-between flex-wrap gap-2">
@@ -1469,7 +1475,7 @@ export default function App() {
                   return (
                     <div
                       key={s.id}
-                      className="min-w-[205px] shrink-0 p-3 rounded-xl border flex flex-col justify-between gap-2"
+                      className="min-w-[220px] sm:min-w-[205px] shrink-0 p-3 rounded-xl border flex flex-col justify-between gap-2"
                       style={{
                         background: isPlaying ? 'rgba(108,155,255,0.14)' : 'var(--bg-raised)',
                         borderColor: isPlaying ? 'var(--accent)' : 'var(--border)',
@@ -1489,7 +1495,7 @@ export default function App() {
                           <>
                             <button
                               onClick={() => togglePlaySlice(clip)}
-                              className="px-2.5 py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                              className="min-h-[40px] sm:min-h-0 px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                               style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
                             >
                               {isPlaying ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
@@ -1498,7 +1504,7 @@ export default function App() {
                             <a
                               href={clip.url}
                               download={`clip_${String(s.id).padStart(3, '0')}.wav`}
-                              className="px-2 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1"
+                              className="min-h-[40px] sm:min-h-0 px-3 py-1.5 sm:px-2 sm:py-1 rounded-lg border text-xs sm:text-[11px] font-semibold inline-flex items-center gap-1"
                               style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                               title="تنزيل المقطع الصوتي"
                             >
@@ -1520,7 +1526,7 @@ export default function App() {
 
             {/* Cuts Table */}
             <div
-              className="rounded-2xl border overflow-x-auto"
+              className="rounded-2xl border overflow-x-auto smooth-scroll-x"
               style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
             >
               <table className="w-full text-sm text-right border-collapse">
@@ -1546,14 +1552,14 @@ export default function App() {
                       }}
                     >
                       <td className="p-3 font-bold tabular-nums">{s.id}</td>
-                      <td className="p-3">{s.text}</td>
-                      <td className="p-3" style={{ color: 'var(--text-muted)' }}>{s.matchedText}</td>
+                      <td className="p-3 min-w-[160px]">{s.text}</td>
+                      <td className="p-3 min-w-[140px]" style={{ color: 'var(--text-muted)' }}>{s.matchedText}</td>
                       <td className="p-3">
-                        <div className="inline-flex items-center gap-1" dir="ltr">
+                        <div className="inline-flex items-center gap-1.5" dir="ltr">
                           <button
                             disabled={idx === 0}
                             onClick={() => nudgeStart(s.id, -0.1)}
-                            className="w-7 h-7 rounded border text-xs cursor-pointer disabled:opacity-40"
+                            className="w-10 h-10 sm:w-7 sm:h-7 rounded-lg sm:rounded border text-sm sm:text-xs font-bold cursor-pointer disabled:opacity-40"
                             style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
                           >
                             -
@@ -1564,7 +1570,7 @@ export default function App() {
                           <button
                             disabled={idx === 0}
                             onClick={() => nudgeStart(s.id, 0.1)}
-                            className="w-7 h-7 rounded border text-xs cursor-pointer disabled:opacity-40"
+                            className="w-10 h-10 sm:w-7 sm:h-7 rounded-lg sm:rounded border text-sm sm:text-xs font-bold cursor-pointer disabled:opacity-40"
                             style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
                           >
                             +
@@ -1605,21 +1611,21 @@ export default function App() {
           <div>
             <div className="flex items-center justify-between gap-4 mb-5 flex-wrap">
               <div>
-                <h1 className="text-2xl font-bold">3. توزيع المشاهد على الخط الزمني</h1>
+                <h1 className="text-xl sm:text-2xl font-bold">3. توزيع المشاهد على الخط الزمني</h1>
                 <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
                   خط زمني متصل بدون أي فراغات؛ الفيديوهات صامتة وتمتد لتطابق مدة المقطع بالكامل.
                 </p>
               </div>
               <button
                 onClick={() => setStage('motion')}
-                className="px-5 py-2.5 rounded-xl font-semibold cursor-pointer"
+                className="min-h-[44px] sm:min-h-0 w-full sm:w-auto px-5 py-2.5 rounded-xl font-semibold cursor-pointer"
                 style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
               >
                 متابعة إلى الحركات
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+            <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
               {segments.map((s) => {
                 const segDur = s.end - s.start;
                 const speed = s.videoDuration ? s.videoDuration / segDur : 1;
@@ -1630,7 +1636,7 @@ export default function App() {
                     style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                   >
                     <div
-                      className="h-28 relative flex items-center justify-center text-white font-bold text-2xl tabular-nums"
+                      className="h-32 sm:h-28 relative flex items-center justify-center text-white font-bold text-2xl tabular-nums"
                       style={{ background: s.color }}
                     >
                       #{s.id}
@@ -1659,9 +1665,9 @@ export default function App() {
         {/* Stage 4: Free-Order Motion Studio + Instant Preview + Snap Zoom */}
         {stage === 'motion' && (
           <div>
-            <div className="flex items-center justify-between gap-4 mb-4 flex-wrap">
+            <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
               <div>
-                <h1 className="text-2xl font-bold">4. حركات الصور (تنقّل حر ومعاينة فورية)</h1>
+                <h1 className="text-xl sm:text-2xl font-bold">4. حركات الصور (تنقّل حر ومعاينة فورية)</h1>
                 <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
                   انتقل لأي مشهد بأي ترتيب دون قيود، ضع النقطة الزرقاء (<span dir="ltr" className="font-mono">#4C8DFF</span>)، وشغّل الحركة فوراً.
                 </p>
@@ -1674,11 +1680,11 @@ export default function App() {
                   </p>
                 )}
               </div>
-              <div className="flex items-center gap-2.5 flex-wrap">
+              <div className="flex items-center gap-2.5 flex-wrap w-full sm:w-auto">
                 <button
                   onClick={translateAllScenesSequentially}
                   disabled={translatingScenes}
-                  className="px-4 py-2.5 rounded-xl border text-sm font-semibold cursor-pointer disabled:opacity-60"
+                  className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-4 py-2.5 rounded-xl border text-sm font-semibold cursor-pointer disabled:opacity-60"
                   style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
                 >
                   {translatingScenes && translationProgress
@@ -1690,7 +1696,7 @@ export default function App() {
                     stopLivePreview();
                     setStage('sfx');
                   }}
-                  className="px-6 py-2.5 rounded-xl font-semibold cursor-pointer"
+                  className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-5 py-2.5 rounded-xl font-semibold cursor-pointer"
                   style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
                 >
                   متابعة إلى المؤثرات الصوتية ←
@@ -1698,9 +1704,9 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-4 mb-4 flex-wrap">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-4">
               <div
-                className="inline-flex flex-wrap p-1 rounded-xl border gap-1"
+                className="inline-flex flex-wrap p-1 rounded-xl border gap-1.5"
                 style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
               >
                 {MOTION_TABS.map((t) => {
@@ -1710,7 +1716,7 @@ export default function App() {
                     <button
                       key={t.id}
                       onClick={() => setMotionTab(t.id)}
-                      className="px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5"
+                      className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5"
                       style={{
                         background: active ? 'var(--accent-btn)' : 'transparent',
                         color: active ? 'var(--on-accent)' : 'var(--text-muted)',
@@ -1724,9 +1730,9 @@ export default function App() {
                 })}
               </div>
 
-              <div className="flex items-center gap-4 flex-wrap text-xs">
-                <label className="flex items-center gap-2">
-                  <span>القوة:</span>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-4 text-xs w-full md:w-auto">
+                <label className="flex items-center gap-3 w-full sm:w-auto">
+                  <span className="shrink-0 font-semibold">القوة:</span>
                   <input
                     type="range"
                     min={5}
@@ -1742,12 +1748,13 @@ export default function App() {
                         }));
                       }
                     }}
+                    className="flex-1 sm:w-32"
                   />
-                  <span className="font-mono tabular-nums">{globalStrength}%</span>
+                  <span className="font-mono tabular-nums w-10 text-left">{globalStrength}%</span>
                 </label>
 
-                <label className="flex items-center gap-2">
-                  <span>مدة الحركة:</span>
+                <label className="flex items-center gap-3 w-full sm:w-auto">
+                  <span className="shrink-0 font-semibold">مدة الحركة:</span>
                   <input
                     type="range"
                     min={2}
@@ -1764,49 +1771,52 @@ export default function App() {
                         }));
                       }
                     }}
+                    className="flex-1 sm:w-32"
                   />
-                  <span className="font-mono tabular-nums">{motionDuration.toFixed(1)}ث</span>
+                  <span className="font-mono tabular-nums w-10 text-left">{motionDuration.toFixed(1)}ث</span>
                 </label>
               </div>
             </div>
 
             {activeImage && (
-              <div className="grid grid-cols-[44px_1fr_44px] items-center gap-3 mb-4">
+              <div className="grid grid-cols-2 sm:grid-cols-[44px_1fr_44px] items-center gap-2.5 sm:gap-3 mb-4">
                 <button
                   disabled={activeIdx <= 0}
                   onClick={() =>
                     activeIdx > 0 && handleSelectSceneFreeOrder(imageSegments[activeIdx - 1])
                   }
-                  className="w-11 h-11 rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-35"
+                  aria-label="المشهد السابق"
+                  className="order-2 sm:order-1 w-full h-12 sm:w-11 sm:h-11 rounded-xl sm:rounded-full border flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer disabled:opacity-35"
                   style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                 >
                   <ChevronRight className="w-5 h-5" />
+                  <span className="sm:hidden">السابق</span>
                 </button>
 
                 <div
-                  className="rounded-2xl border p-4 flex flex-col items-center justify-center"
+                  className="col-span-2 sm:col-span-1 order-1 sm:order-2 rounded-2xl border p-3 sm:p-4 flex flex-col items-center justify-center"
                   style={{ background: '#08090C', borderColor: 'var(--border)' }}
                 >
                   <div className="w-full flex flex-wrap items-center justify-between gap-2 text-xs mb-3 text-slate-300">
                     <span className="tabular-nums font-semibold">
                       صورة {activeIdx + 1} من {imageSegments.length} · مشهد #{activeImage.id}
                     </span>
-                    <div className="flex items-center gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
                       {livePreviewSegId === activeImage.id && livePreviewWithAudio ? (
                         <button
                           onClick={stopLivePreview}
-                          className="px-3 py-1 rounded-lg bg-slate-700 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+                          className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-3.5 py-2 sm:px-3 sm:py-1 rounded-lg bg-slate-700 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
                         >
-                          <Square className="w-3 h-3" />
+                          <Square className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                           إيقاف التشغيل ({livePreviewElapsed.toFixed(1)}ث)
                         </button>
                       ) : (
                         <button
                           onClick={() => playInstantSceneMotion(undefined, undefined, true)}
-                          className="px-3 py-1 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
+                          className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-3.5 py-2 sm:px-3 sm:py-1 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
                           style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
                         >
-                          <Play className="w-3 h-3" />
+                          <Play className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                           تشغيل مع الصوت
                         </button>
                       )}
@@ -1814,32 +1824,32 @@ export default function App() {
                       {livePreviewSegId === activeImage.id && !livePreviewWithAudio ? (
                         <button
                           onClick={stopLivePreview}
-                          className="px-3 py-1 rounded-lg bg-slate-700 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
+                          className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-3.5 py-2 sm:px-3 sm:py-1 rounded-lg bg-slate-700 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
                         >
-                          <Square className="w-3 h-3" />
+                          <Square className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                           إيقاف العرض ({livePreviewElapsed.toFixed(1)}ث)
                         </button>
                       ) : (
                         <button
                           onClick={() => playInstantSceneMotion(undefined, undefined, false)}
-                          className="px-3 py-1 rounded-lg border font-semibold flex items-center gap-1.5 cursor-pointer"
+                          className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-3.5 py-2 sm:px-3 sm:py-1 rounded-lg border font-semibold flex items-center gap-1.5 cursor-pointer"
                           style={{ borderColor: 'var(--border)', background: 'var(--bg-surface)', color: 'var(--text-primary)' }}
                         >
-                          <Play className="w-3 h-3" />
+                          <Play className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                           تحريك المشهد
                         </button>
                       )}
 
                       <button
                         onClick={applySnapZoomNow}
-                        className="px-3 py-1 rounded-lg border font-semibold flex items-center gap-1 cursor-pointer"
+                        className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-3 sm:py-1 rounded-lg border font-semibold flex items-center gap-1 cursor-pointer"
                         style={{
                           borderColor: 'var(--accent)',
                           color: '#E8EDF3',
                           background: 'rgba(108,155,255,0.18)',
                         }}
                       >
-                        <Zap className="w-3 h-3" />
+                        <Zap className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                         حركة خاطفة
                       </button>
 
@@ -1853,9 +1863,9 @@ export default function App() {
                               return next;
                             });
                           }}
-                          className="px-2.5 py-1 rounded bg-red-500/20 text-red-300 flex items-center gap-1 cursor-pointer"
+                          className="min-h-[44px] sm:min-h-0 px-3 py-2 sm:px-2.5 sm:py-1 rounded-lg bg-red-500/20 text-red-300 flex items-center gap-1 cursor-pointer"
                         >
-                          <Trash2 className="w-3 h-3" />
+                          <Trash2 className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
                           مسح النقطة
                         </button>
                       )}
@@ -1868,7 +1878,7 @@ export default function App() {
                     className="relative w-full max-w-xl aspect-video rounded-lg cursor-crosshair overflow-hidden select-none"
                   >
                     <div
-                      className="w-full h-full flex flex-col items-center justify-center text-white/95 text-xl font-bold will-change-transform"
+                      className="w-full h-full flex flex-col items-center justify-center text-white/95 text-lg sm:text-xl font-bold will-change-transform"
                       style={{
                         background: activeImage.color,
                         transform: livePreviewSegId === activeImage.id ? liveTransform : 'scale(1)',
@@ -1899,7 +1909,7 @@ export default function App() {
 
                     {assignments[activeImage.id] && (
                       <div
-                        className="absolute w-6 h-6 -translate-x-1/2 -translate-y-1/2 rounded-full border-[3px] border-white focus-dot-pulse pointer-events-none"
+                        className="absolute w-7 h-7 sm:w-6 sm:h-6 -translate-x-1/2 -translate-y-1/2 rounded-full border-[3px] border-white focus-dot-pulse pointer-events-none"
                         style={{
                           background: '#4C8DFF',
                           left: `${assignments[activeImage.id].x * 100}%`,
@@ -1916,9 +1926,11 @@ export default function App() {
                     activeIdx < imageSegments.length - 1 &&
                     handleSelectSceneFreeOrder(imageSegments[activeIdx + 1])
                   }
-                  className="w-11 h-11 rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-35"
+                  aria-label="المشهد التالي"
+                  className="order-3 w-full h-12 sm:w-11 sm:h-11 rounded-xl sm:rounded-full border flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer disabled:opacity-35"
                   style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                 >
+                  <span className="sm:hidden">التالي</span>
                   <ChevronLeft className="w-5 h-5" />
                 </button>
               </div>
@@ -1982,15 +1994,15 @@ export default function App() {
                       thumbRefs.current[img.id] = el;
                     }}
                     onClick={() => handleSelectSceneFreeOrder(img)}
-                    className="relative w-28 h-16 rounded-lg shrink-0 border-2 overflow-hidden flex flex-col items-center justify-center text-white text-xs font-bold cursor-pointer transition-transform"
+                    className="relative w-32 h-20 sm:w-28 sm:h-16 rounded-lg shrink-0 border-2 overflow-hidden flex flex-col items-center justify-center text-white text-xs font-bold cursor-pointer transition-transform"
                     style={{
                       background: img.color,
                       borderColor: isSel ? 'var(--accent)' : a ? 'var(--success-text)' : 'var(--border)',
                     }}
                   >
-                    <span className="tabular-nums">#{img.id}</span>
+                    <span className="tabular-nums text-sm sm:text-xs">#{img.id}</span>
                     <span
-                      className="text-[10px] px-1.5 py-0.5 rounded mt-0.5"
+                      className="text-[11px] sm:text-[10px] px-1.5 py-0.5 rounded mt-0.5"
                       style={{
                         background: a ? 'rgba(87,211,155,0.22)' : 'rgba(0,0,0,0.45)',
                         color: a ? '#A8F5CF' : '#CBD5E1',
@@ -2025,15 +2037,15 @@ export default function App() {
           <div className="space-y-5">
             <div className="flex items-center justify-between gap-4 flex-wrap">
               <div>
-                <h1 className="text-2xl font-bold">6. التصدير على مرحلتين والتقرير النهائي</h1>
+                <h1 className="text-xl sm:text-2xl font-bold">6. التصدير على مرحلتين والتقرير النهائي</h1>
                 <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
                   المرحلة 1 (قص الصوت) مستقلة تماماً عن المرحلة 2 (تجهيز كل مشهد على حدة) مع دمج {sfxPlan.placements.length} مؤثر صوتي بأمان.
                 </p>
               </div>
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
                 <button
                   onClick={() => setStage('sfx')}
-                  className="px-4 py-2 rounded-xl border text-sm cursor-pointer"
+                  className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-4 py-2.5 sm:py-2 rounded-xl border text-sm cursor-pointer"
                   style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                 >
                   تعديل المؤثرات الصوتية
@@ -2041,7 +2053,7 @@ export default function App() {
                 <button
                   disabled={jobActive}
                   onClick={() => runTwoStageExport(true)}
-                  className="px-5 py-2 rounded-xl font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                  className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-5 py-2.5 sm:py-2 rounded-xl font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
                   style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
                 >
                   <Play className="w-4 h-4" />
@@ -2193,15 +2205,43 @@ export default function App() {
 
             <div className="flex items-center justify-end gap-2 pt-2">
               <a
-                href="/autocut-windows.zip"
+                href="./autocut-windows.zip"
                 download="autocut-windows.zip"
-                className="px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-2"
+                className="min-h-[44px] px-4 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-2"
                 style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
               >
                 <Download className="w-4 h-4" />
                 تنزيل الحزمة الآن (.zip)
               </a>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Android Chrome Install Guide Modal */}
+      {showAndroidGuide && (
+        <div
+          className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
+          onClick={() => setShowAndroidGuide(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border p-6 space-y-4"
+            style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-lg font-bold">تثبيت AutoCut على موبايل أندرويد</h3>
+            <p className="text-sm leading-6" style={{ color: 'var(--text-muted)' }}>
+              1. اضغط على قائمة المتصفح (<strong>⋮</strong>) أعلى يمين أو يسار Chrome.<br />
+              2. اختر <strong>تثبيت التطبيق (Install app)</strong> أو <strong>الإضافة إلى الشاشة الرئيسية</strong>.<br />
+              3. سيفتح التطبيق من الشاشة الرئيسية بملء الشاشة ويعمل أوفلاين.
+            </p>
+            <button
+              onClick={() => setShowAndroidGuide(false)}
+              className="w-full min-h-[44px] py-2.5 rounded-xl text-sm font-semibold cursor-pointer"
+              style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+            >
+              حسناً
+            </button>
           </div>
         </div>
       )}
@@ -2224,7 +2264,7 @@ export default function App() {
             </p>
             <button
               onClick={() => setShowIOSGuide(false)}
-              className="w-full py-2 rounded-xl text-sm font-semibold cursor-pointer"
+              className="w-full min-h-[44px] py-2.5 rounded-xl text-sm font-semibold cursor-pointer"
               style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
             >
               حسناً

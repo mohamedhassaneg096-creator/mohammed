@@ -54,7 +54,48 @@ body {
   color: var(--text-primary);
   font-family: "IBM Plex Sans Arabic", "Segoe UI", Tahoma, sans-serif;
   direction: rtl;
+  overflow-x: hidden;
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  padding-left: env(safe-area-inset-left);
+  padding-right: env(safe-area-inset-right);
+  -webkit-tap-highlight-color: transparent;
   transition: background-color 160ms ease, color 160ms ease;
+}
+
+button,
+a,
+[role="button"],
+input[type="checkbox"],
+select {
+  touch-action: manipulation;
+}
+
+input[type="range"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+  min-height: 36px;
+  touch-action: pan-y;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  width: 22px;
+  height: 22px;
+  cursor: pointer;
+}
+
+@media (max-width: 768px) {
+  input[type="range"] {
+    min-height: 44px;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    width: 28px;
+    height: 28px;
+  }
+  input[type="checkbox"] {
+    width: 22px;
+    height: 22px;
+  }
 }
 
 .tabular-nums {
@@ -76,7 +117,7 @@ body {
 
 .smooth-scroll-x {
   scroll-behavior: smooth;
+  -webkit-overflow-scrolling: touch;
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
 }
-
