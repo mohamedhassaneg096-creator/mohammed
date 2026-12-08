@@ -50,12 +50,13 @@ async function checkOverflow(label) {
 }
 
 try {
-  // 1. Home (Blue Night default + v1.3.0 badge)
+  // 1. Home (Blue Night default + version badge read from autocut/VERSION)
+  const expectedVer = fs.readFileSync(path.resolve('autocut/VERSION'), 'utf-8').trim();
   await page.goto('http://127.0.0.1:8765/', { waitUntil: 'networkidle' });
   await page.waitForTimeout(300);
   const verText = await page.textContent('#app-version-tag');
-  if (!verText || !verText.includes('1.3.0')) {
-    throw new Error(`Expected v1.3.0 version tag, got: ${verText}`);
+  if (!verText || !verText.includes(expectedVer)) {
+    throw new Error(`Expected v${expectedVer} version tag, got: ${verText}`);
   }
   await checkOverflow('home_blue_night');
   await page.screenshot({ path: path.join(shotsDir, 'v13_01_home_blue_night.png') });
@@ -88,9 +89,17 @@ try {
   await checkOverflow('cuts_capcut_track');
   await page.screenshot({ path: path.join(shotsDir, 'v13_03_cuts_capcut_audio_track.png') });
 
-  // 4. Screen 4: Free-order Motion Studio + Plain Bilingual Caption + Audio+Motion Preview + Snap Zoom + #4C8DFF focus dot
+  // 4. Screen 4: Free-order Motion Studio + Translate Scenes + Plain Bilingual Caption + Audio+Motion Preview + Snap Zoom + #4C8DFF focus dot
   await page.click('.stepper-list [data-stage="motion"]');
   await page.waitForTimeout(450);
+
+  // Verify "ترجمة المشاهد" button exists and can run sequentially
+  const translateBtnText = (await page.textContent('#btn-translate-scenes') || '').trim();
+  if (!translateBtnText.includes('ترجمة المشاهد')) {
+    throw new Error(`Expected ترجمة المشاهد button, got: ${translateBtnText}`);
+  }
+  await page.click('#btn-translate-scenes');
+  await page.waitForTimeout(300);
 
   // Free-order jump directly to the last image scene (#5) without animating earlier scenes!
   const lastThumb = page.locator('.strip-item').last();

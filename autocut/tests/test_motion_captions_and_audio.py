@@ -19,7 +19,7 @@ from app.project import (
     load_scene_translations,
     save_scene_translations,
 )
-from app.sfx_ai import translate_scenes_ai
+from app.sfx_ai import is_mostly_arabic, translate_scene_to_arabic_ai, translate_scenes_ai
 from app.transcribe import probe_media_duration
 from tests.make_sample import make_sine_audio, make_solid_scene_image
 
@@ -53,44 +53,35 @@ class TestStage4CaptionsAndAudioPreview(unittest.TestCase):
                     "source_hash": "def456",
                     "source": "في قلب الأندلس بدأت القصة",
                     "ar": "في قلب الأندلس بدأت القصة",
-                    "en": "In the heart of Andalusia the story began",
+                    "en": "",
                 },
             }
         }
         save_scene_translations(pid, payload, projects_root=self.proj_root)
         loaded = load_scene_translations(pid, projects_root=self.proj_root)
         self.assertEqual(loaded["items"]["1"]["ar"], "يهطل المطر بهدوء فوق مدينة النيون")
-        self.assertEqual(loaded["items"]["2"]["en"], "In the heart of Andalusia the story began")
+        self.assertEqual(loaded["items"]["2"]["ar"], "في قلب الأندلس بدأت القصة")
 
-    def test_translate_scenes_ai_validation_and_parsing(self) -> None:
+    def test_translate_scenes_ai_validation_and_arabic_skip(self) -> None:
+        self.assertTrue(is_mostly_arabic("أشرقت الشمس فوق المدينة"))
+        self.assertFalse(is_mostly_arabic("Rain falls softly"))
+        self.assertFalse(is_mostly_arabic("Guten Morgen Berlin"))
+
         with self.assertRaises(ValueError):
-            translate_scenes_ai(api_key="", scenes=[{"id": 1, "text": "Hello"}])
+            translate_scene_to_arabic_ai(api_key="", text="Hello")
 
+        # Arabic text must skip API calls completely (works even with empty api_key)
+        self.assertEqual(
+            translate_scene_to_arabic_ai(api_key="", text="في قلب الأندلس"),
+            "في قلب الأندلس",
+        )
         self.assertEqual(translate_scenes_ai(api_key="test-key", scenes=[]), {})
 
         fake_resp = {
             "candidates": [
                 {
                     "content": {
-                        "parts": [
-                            {
-                                "text": json.dumps(
-                                    [
-                                        {
-                                            "id": "1",
-                                            "ar": "يهطل المطر بهدوء",
-                                            "en": "Rain falls softly",
-                                        },
-                                        {
-                                            "id": "2",
-                                            "ar": "أشرقت الشمس فوق المدينة",
-                                            "en": "The sun rose over the city",
-                                        },
-                                    ],
-                                    ensure_ascii=False,
-                                )
-                            }
-                        ]
+                        "parts": [{"text": "يهطل المطر بهدوء"}]
                     }
                 }
             ]
@@ -105,10 +96,12 @@ class TestStage4CaptionsAndAudioPreview(unittest.TestCase):
                 ],
                 model="gemini-4-hydrogen",
             )
+            # Only non-Arabic scene #1 should hit the AI API; scene #2 is skipped
             self.assertEqual(mock_http.call_count, 1)
             self.assertEqual(out["1"]["ar"], "يهطل المطر بهدوء")
             self.assertEqual(out["1"]["en"], "Rain falls softly")
-            self.assertEqual(out["2"]["en"], "The sun rose over the city")
+            self.assertEqual(out["2"]["ar"], "أشرقت الشمس فوق المدينة")
+            self.assertEqual(out["2"]["en"], "")
 
     def test_motion_preview_mux_with_scene_audio_slice(self) -> None:
         proj = create_project("معاينة بالصوت", projects_root=self.proj_root)

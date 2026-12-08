@@ -65,6 +65,15 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
 
+  app.get('/api/version', (_req, res) => {
+    try {
+      const v = fs.readFileSync(path.join(__dirname, 'autocut', 'VERSION'), 'utf-8').trim().replace(/^v/i, '');
+      res.json({ ok: true, version: v || '1.4.0' });
+    } catch {
+      res.json({ ok: true, version: '1.4.0' });
+    }
+  });
+
   app.post('/api/sfx/test-connection', async (req, res) => {
     const apiKey = resolveApiKey(req.body?.apiKey);
     const model = cleanModel(req.body?.model);
@@ -275,6 +284,32 @@ async function startServer() {
       res.json({ ok: true, translations: {} });
       return;
     }
+
+    const isMostlyArabic = (txt: string): boolean => {
+      const arMatches = txt.match(/[\u0600-\u06FF]/g) || [];
+      const otherMatches = txt.match(/[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF]/g) || [];
+      return arMatches.length > 0 && arMatches.length >= otherMatches.length;
+    };
+
+    const translations: Record<string, { ar: string; en: string }> = {};
+    const nonArabicScenes: Array<{ id: string; text: string }> = [];
+
+    for (const s of scenes as Array<{ id?: number | string; text?: string }>) {
+      const sid = String(s.id ?? '');
+      const txt = String(s.text || '').trim();
+      if (!txt) continue;
+      if (isMostlyArabic(txt)) {
+        translations[sid] = { ar: txt, en: '' };
+      } else {
+        nonArabicScenes.push({ id: sid, text: txt });
+      }
+    }
+
+    if (!nonArabicScenes.length) {
+      res.json({ ok: true, translations });
+      return;
+    }
+
     if (!apiKey) {
       res.status(400).json({ ok: false, error: 'لا يوجد مفتاح API متاح لترجمة نصوص المشاهد.' });
       return;
@@ -282,46 +317,20 @@ async function startServer() {
 
     try {
       const ai = makeAiClient(apiKey);
-      const compact = scenes.map((s: { id?: number | string; text?: string }) => ({
-        id: String(s.id ?? ''),
-        text: String(s.text || '').trim(),
-      }));
-      const resp = await ai.models.generateContent({
-        model,
-        contents: JSON.stringify(compact),
-        config: {
-          systemInstruction: [
-            'أنت مترجم نصوص مشاهد فيديو. لكل مشهد، أعد JSON فقط بالشكل المطلوب:',
-            '- الحقل ar: يجب أن يكون دائماً باللغة العربية الواضحة السليمة ويترجم بدقة ما قيل في المشهد.',
-            '- الحقل en: إذا كان النص الأصلي بلغة غير العربية (مثل الإنجليزية أو غيرها) أعده بالإنجليزية أو بنصه الأصلي الواضح، وإذا كان النص الأصلي بالعربية فترجمه إلى الإنجليزية بدقة.',
-            '- لا تضف أي شرح أو علامات إضافية، فقط النص المترجم.',
-          ].join('\n'),
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                id: { type: Type.STRING },
-                ar: { type: Type.STRING },
-                en: { type: Type.STRING },
-              },
-              required: ['id', 'ar', 'en'],
-            },
+      for (const item of nonArabicScenes) {
+        const resp = await ai.models.generateContent({
+          model,
+          contents: `ترجم النص التالي إلى اللغة العربية ترجمة طبيعية وسليمة، وأعد الترجمة العربية فقط من غير أي شرح أو إضافات أو علامات تنصيص:\n\n${item.text}`,
+          config: {
+            systemInstruction:
+              'أنت مترجم محترف. ترجم النص إلى العربية الفصحى الطبيعية السليمة. أعد النص العربي المترجم فقط بدون أي مقدمات أو شرح أو إضافات.',
           },
-        },
-      });
-      const translations: Record<string, { ar: string; en: string }> = {};
-      const parsed = JSON.parse(resp.text || '[]');
-      if (Array.isArray(parsed)) {
-        for (const row of parsed) {
-          if (row?.id != null) {
-            translations[String(row.id)] = {
-              ar: String(row.ar || '').trim(),
-              en: String(row.en || '').trim(),
-            };
-          }
-        }
+        });
+        const ar = String(resp.text || '').trim().replace(/^["«»""']+|["«»""']+$/g, '').trim();
+        translations[item.id] = {
+          ar: ar || item.text,
+          en: item.text,
+        };
       }
       res.json({ ok: true, translations });
     } catch (err) {

@@ -69,9 +69,11 @@ from .sfx import (
 )
 from .sfx_ai import (
     FREE_LLM_MODELS,
+    is_mostly_arabic,
     plan_sfx_placements_ai,
     suggest_sfx_names_ai,
     test_ai_connection,
+    translate_scene_to_arabic_ai,
     translate_scenes_ai,
 )
 from .timeline import TimelineInvariantError, build_timeline
@@ -916,7 +918,7 @@ async def api_preview_motion(project_id: str, payload: Dict[str, Any]) -> Dict[s
 
 @app.post("/api/projects/{project_id}/translate-scenes")
 async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Translate uncached scene texts to Arabic + English/original and persist offline in scene_translations.json."""
+    """Translate uncached non-Arabic scene texts sequentially to natural Arabic and persist in scene_translations.json."""
     import hashlib
 
     payload = payload or {}
@@ -927,10 +929,15 @@ async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]
 
     cuts = load_cuts(project_id) or {}
     segments = cuts.get("segments") or []
+    target_seg_id = payload.get("segment_id")
+    if target_seg_id is not None:
+        segments = [s for s in segments if str(s.get("id")) == str(target_seg_id)]
+
     cached = load_scene_translations(project_id)
     items: Dict[str, Dict[str, str]] = dict(cached.get("items") or {})
 
     to_translate: List[Dict[str, Any]] = []
+    saved_arabic = False
     for seg in segments:
         sid = str(seg.get("id"))
         src = str(seg.get("text") or seg.get("matched_text") or "").strip()
@@ -940,7 +947,20 @@ async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]
         prev = items.get(sid)
         if prev and prev.get("source_hash") == shash and prev.get("ar"):
             continue
+        if is_mostly_arabic(src):
+            items[sid] = {
+                "source_hash": shash,
+                "source": src,
+                "ar": src,
+                "en": (prev or {}).get("en", "") if (prev and prev.get("source_hash") == shash) else "",
+            }
+            saved_arabic = True
+            continue
         to_translate.append({"id": sid, "text": src, "hash": shash})
+
+    if saved_arabic and not to_translate:
+        save_scene_translations(project_id, {"items": items})
+        return {"ok": True, "skipped_arabic": True, "scene_translations": {"items": items}}
 
     if not to_translate:
         return {"ok": True, "scene_translations": {"items": items}}
@@ -955,28 +975,26 @@ async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]
     model = str(payload.get("model") or saved_ai.get("model") or "gemini-4-hydrogen").strip()
 
     if not api_key:
+        if saved_arabic:
+            save_scene_translations(project_id, {"items": items})
         return {
             "ok": False,
             "missing_key": True,
-            "error": "لا يوجد مفتاح API محفوظ لترجمة المشاهد.",
+            "error": "يرجى إدخال وحفظ مفتاح الـ API أولاً من إعدادات الذكاء الاصطناعي.",
             "scene_translations": {"items": items},
         }
 
     try:
-        for i in range(0, len(to_translate), 40):
-            chunk = to_translate[i : i + 40]
-            translated = translate_scenes_ai(api_key=api_key, scenes=chunk, model=model)
-            for row in chunk:
-                sid = row["id"]
-                tr = translated.get(sid) or {}
-                if tr.get("ar") or tr.get("en"):
-                    items[sid] = {
-                        "source_hash": row["hash"],
-                        "source": row["text"],
-                        "ar": tr.get("ar") or row["text"],
-                        "en": tr.get("en") or row["text"],
-                    }
-        save_scene_translations(project_id, {"items": items})
+        for row in to_translate:
+            sid = row["id"]
+            ar = translate_scene_to_arabic_ai(api_key=api_key, text=row["text"], model=model)
+            items[sid] = {
+                "source_hash": row["hash"],
+                "source": row["text"],
+                "ar": ar or row["text"],
+                "en": row["text"],
+            }
+            save_scene_translations(project_id, {"items": items})
         return {"ok": True, "scene_translations": {"items": items}}
     except (ValueError, ConnectionError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc), "scene_translations": {"items": items}}

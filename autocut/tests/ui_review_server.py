@@ -184,6 +184,26 @@ def seed_demo_project(projects_root: Path) -> str:
                 library_root=lib_root,
             )
 
+    import hashlib
+    demo_en = {
+        "1": "In the heart of Andalusia, the story of a radiant civilization began",
+        "2": "Cordoba was a center of science, architecture, and the arts",
+        "3": "And water flowed through the gardens of the Alhambra Palace",
+        "4": "Libraries and schools flourished in every city",
+        "5": "And the legacy of that era remained timeless until today",
+    }
+    seeded_items = {}
+    for seg in (cuts.get("segments") or []):
+        sid = str(seg.get("id"))
+        src = str(seg.get("text") or seg.get("matched_text") or "").strip()
+        seeded_items[sid] = {
+            "source_hash": hashlib.sha1(src.encode("utf-8")).hexdigest()[:16],
+            "source": src,
+            "ar": src,
+            "en": demo_en.get(sid, f"Scene {sid}"),
+        }
+    save_scene_translations(pid, {"items": seeded_items}, projects_root=projects_root)
+
     return pid
 
 
@@ -264,7 +284,7 @@ def make_handler(projects_root: Path):
                     "ok": True,
                     "configured": True,
                     "local_version": get_app_version(),
-                    "remote_version": "1.3.1",
+                    "remote_version": "1.4.1",
                     "update_available": True,
                     "commit_date": "2026-11-25T12:00:00Z",
                     "subfolder": "autocut",
@@ -407,7 +427,7 @@ def make_handler(projects_root: Path):
                     "ok": True,
                     "source": "github",
                     "local_version": get_app_version(),
-                    "remote_version": "1.3.1",
+                    "remote_version": "1.4.1",
                     "update_available": True,
                     "commit_date": "2026-11-25T12:00:00Z",
                     "subfolder": "autocut",
@@ -529,22 +549,21 @@ def make_handler(projects_root: Path):
                 if len(parts) == 2 and parts[1] == "translate-scenes":
                     import hashlib
                     cuts = load_cuts(pid, projects_root) or {}
-                    demo_en = {
-                        "1": "In the heart of Andalusia, the story of a radiant civilization began",
-                        "2": "Cordoba was a center of science, architecture, and the arts",
-                        "3": "And water flowed through the gardens of the Alhambra Palace",
-                        "4": "Libraries and schools flourished in every city",
-                        "5": "And the legacy of that era remained timeless until today",
-                    }
-                    items = {}
-                    for seg in (cuts.get("segments") or []):
+                    existing = load_scene_translations(pid, projects_root=projects_root).get("items") or {}
+                    items = dict(existing)
+                    target_sid = body.get("segment_id")
+                    segs = cuts.get("segments") or []
+                    if target_sid is not None:
+                        segs = [s for s in segs if str(s.get("id")) == str(target_sid)]
+                    for seg in segs:
                         sid = str(seg.get("id"))
                         src = str(seg.get("text") or seg.get("matched_text") or "").strip()
+                        prev = items.get(sid) or {}
                         items[sid] = {
                             "source_hash": hashlib.sha1(src.encode("utf-8")).hexdigest()[:16],
                             "source": src,
                             "ar": src,
-                            "en": demo_en.get(sid, f"Scene {sid} English translation"),
+                            "en": prev.get("en", ""),
                         }
                     save_scene_translations(pid, {"items": items}, projects_root=projects_root)
                     self._send_json(200, {"ok": True, "scene_translations": {"items": items}})

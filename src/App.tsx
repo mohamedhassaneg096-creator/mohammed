@@ -34,6 +34,17 @@ import { loadWorkspaceIDB, saveWorkspaceIDB } from './utils/idbStorage';
 import { computeSfxGainLinear } from './utils/sfxAudioEngine';
 import { clampSfxPlan, defaultSfxPlan, getSfxBlobIDB, loadSfxAiSettings, SfxPlan } from './utils/sfxStore';
 
+declare const __APP_VERSION__: string;
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.4.0';
+
+function isMostlyArabicText(text: string): boolean {
+  const s = (text || '').trim();
+  if (!s) return false;
+  const arMatches = s.match(/[\u0600-\u06FF]/g) || [];
+  const otherMatches = s.match(/[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF]/g) || [];
+  return arMatches.length > 0 && arMatches.length >= otherMatches.length;
+}
+
 type Stage = 'inputs' | 'cuts' | 'scenes' | 'motion' | 'sfx' | 'export';
 type MotionType = 'zoom_in' | 'zoom_out' | 'left' | 'right' | 'snap_zoom';
 type ThemePreset = 'blue_night' | 'calm_forest' | 'daylight';
@@ -250,6 +261,8 @@ export default function App() {
     () => INITIAL_SCENE_TRANSLATIONS
   );
   const [translatingScenes, setTranslatingScenes] = useState(false);
+  const [translationProgress, setTranslationProgress] = useState<{ done: number; total: number } | null>(null);
+  const [translationMsg, setTranslationMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Two-stage chunked job state (with Pause / Resume & ETA)
   const [jobActive, setJobActive] = useState(false);
@@ -271,7 +284,6 @@ export default function App() {
   const previewAudioCtxRef = useRef<AudioContext | null>(null);
   const previewSfxSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const previewRunIdRef = useRef(0);
-  const attemptedTranslationKeysRef = useRef<Set<string>>(new Set());
 
   // Bottom thumbnail auto-scroll refs
   const thumbRefs = useRef<Record<number, HTMLButtonElement | null>>({});
@@ -281,7 +293,6 @@ export default function App() {
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [savedLabel, setSavedLabel] = useState('تم الحفظ ✓');
   const idbHydratedRef = useRef(false);
-  const [idbReady, setIdbReady] = useState(false);
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const isOnline = useOnlineStatus();
@@ -320,7 +331,6 @@ export default function App() {
         if (saved.sceneTranslations) setSceneTranslations(saved.sceneTranslations);
       }
       idbHydratedRef.current = true;
-      setIdbReady(true);
     });
     return () => {
       active = false;
@@ -358,74 +368,97 @@ export default function App() {
     }
   }, [currentImageId, stage]);
 
-  // Auto-translate uncached scenes into Arabic + English/original when entering Stage 4
-  useEffect(() => {
-    if (stage !== 'motion' || !isOnline || !idbReady) return;
-    const missing = segments.filter((seg) => {
-      const src = (seg.text || seg.matchedText || '').trim();
-      if (!src) return false;
-      const attemptKey = `${seg.id}:${src}`;
-      if (attemptedTranslationKeysRef.current.has(attemptKey)) return false;
-      const existing = sceneTranslations[seg.id];
-      return !existing || existing.source !== src || !existing.ar || !existing.en;
-    });
-    if (missing.length === 0) return;
-
-    for (const seg of missing) {
-      const src = (seg.text || seg.matchedText || '').trim();
-      attemptedTranslationKeysRef.current.add(`${seg.id}:${src}`);
+  const translateAllScenesSequentially = async () => {
+    if (translatingScenes) return;
+    if (!isOnline) {
+      setTranslationMsg({ ok: false, text: 'يلزم توفر اتصال بالإنترنت لاستخدام ترجمة الذكاء الاصطناعي.' });
+      return;
     }
 
-    let cancelled = false;
-    const controller = new AbortController();
+    const candidates = segments.filter((seg) => Boolean((seg.text || seg.matchedText || '').trim()));
+    if (!candidates.length) return;
+
     setTranslatingScenes(true);
+    setTranslationMsg(null);
+    setTranslationProgress({ done: 0, total: candidates.length });
 
     const aiCfg = loadSfxAiSettings();
-    fetch('/api/motion/translate-scenes', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        apiKey: aiCfg.apiKey || undefined,
-        model: aiCfg.model || undefined,
-        scenes: missing.map((seg) => ({
-          id: seg.id,
-          text: (seg.text || seg.matchedText || '').trim(),
-        })),
-      }),
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        const itemsMap = data?.translations || data?.items;
-        if (cancelled || !data?.ok || !itemsMap) return;
-        setSceneTranslations((prev) => {
-          const next = { ...prev };
-          for (const seg of missing) {
-            const item = itemsMap[String(seg.id)] || itemsMap[seg.id];
-            const src = (seg.text || seg.matchedText || '').trim();
-            if (item && (item.ar || item.en)) {
-              next[seg.id] = {
-                source: src,
-                ar: String(item.ar || src).trim(),
-                en: String(item.en || src).trim(),
-              };
-            }
-          }
-          return next;
-        });
-      })
-      .catch(() => {
-        // Silent offline/fallback handling
-      })
-      .finally(() => {
-        if (!cancelled) setTranslatingScenes(false);
-      });
+    let translatedCount = 0;
+    let skippedArabicCount = 0;
 
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [stage, isOnline, idbReady, segments, sceneTranslations]);
+    try {
+      for (let i = 0; i < candidates.length; i++) {
+        const seg = candidates[i];
+        const src = (seg.text || seg.matchedText || '').trim();
+        const existing = sceneTranslations[seg.id];
+
+        if (existing && existing.source === src && existing.ar) {
+          setTranslationProgress({ done: i + 1, total: candidates.length });
+          continue;
+        }
+
+        if (isMostlyArabicText(src)) {
+          skippedArabicCount += 1;
+          setSceneTranslations((prev) => ({
+            ...prev,
+            [seg.id]: {
+              source: src,
+              ar: src,
+              en: prev[seg.id]?.source === src ? prev[seg.id].en : '',
+            },
+          }));
+          setTranslationProgress({ done: i + 1, total: candidates.length });
+          continue;
+        }
+
+        const res = await fetch('/api/motion/translate-scenes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            apiKey: aiCfg.apiKey || undefined,
+            model: aiCfg.model || undefined,
+            scenes: [{ id: seg.id, text: src }],
+          }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.ok) {
+          setTranslationMsg({
+            ok: false,
+            text: data?.error || 'تعذر ترجمة المشهد عبر الذكاء الاصطناعي.',
+          });
+          return;
+        }
+
+        const itemsMap = data.translations || data.items || {};
+        const item = itemsMap[String(seg.id)] || itemsMap[seg.id];
+        if (item && (item.ar || item.en)) {
+          translatedCount += 1;
+          setSceneTranslations((prev) => ({
+            ...prev,
+            [seg.id]: {
+              source: src,
+              ar: String(item.ar || src).trim(),
+              en: src,
+            },
+          }));
+        }
+        setTranslationProgress({ done: i + 1, total: candidates.length });
+      }
+
+      if (translatedCount > 0) {
+        setTranslationMsg({ ok: true, text: `تمت ترجمة ${translatedCount} مشهد وحفظها ✓` });
+      } else if (skippedArabicCount === candidates.length) {
+        setTranslationMsg({ ok: true, text: 'جميع المشاهد باللغة العربية بالفعل ✓' });
+      } else {
+        setTranslationMsg({ ok: true, text: 'جميع المشاهد مترجمة ومحفوظة بالفعل ✓' });
+      }
+    } catch {
+      setTranslationMsg({ ok: false, text: 'تعذر الاتصال بخدمة الترجمة. تحقق من الإنترنت والمفتاح.' });
+    } finally {
+      setTranslatingScenes(false);
+      setTranslationProgress(null);
+    }
+  };
 
   // Cleanup animation frame & audio playback on unmount
   useEffect(() => {
@@ -930,7 +963,7 @@ export default function App() {
             className="text-xs font-mono px-2 py-0.5 rounded border"
             style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
           >
-            v1.3.0
+            v{APP_VERSION}
           </span>
         </div>
 
@@ -1059,7 +1092,7 @@ export default function App() {
             <Terminal className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
             <div>
               <div className="font-semibold text-sm">
-                تشغيل AutoCut v1.3.0 محلياً على جهازك (Windows 10/11 + تطبيق ويب PWA — مجاني 100%)
+                تشغيل AutoCut v{APP_VERSION} محلياً على جهازك (Windows 10/11 + تطبيق ويب PWA — مجاني 100%)
               </div>
               <div className="mt-0.5" style={{ color: 'var(--text-muted)' }}>
                 تفريغ خارجي <span dir="ltr" className="font-mono">Vibe</span> (<span dir="ltr" className="font-mono">JSON / SRT / VTT</span>) + قص الصوت فوراً + تصدير هادئ بنمط «خفيف» للمشاريع الطويلة (45–60 دقيقة).
@@ -1632,17 +1665,37 @@ export default function App() {
                 <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
                   انتقل لأي مشهد بأي ترتيب دون قيود، ضع النقطة الزرقاء (<span dir="ltr" className="font-mono">#4C8DFF</span>)، وشغّل الحركة فوراً.
                 </p>
+                {translationMsg && (
+                  <p
+                    className="text-xs mt-1 font-semibold"
+                    style={{ color: translationMsg.ok ? 'var(--success-text)' : 'var(--warning-text)' }}
+                  >
+                    {translationMsg.text}
+                  </p>
+                )}
               </div>
-              <button
-                onClick={() => {
-                  stopLivePreview();
-                  setStage('sfx');
-                }}
-                className="px-6 py-2.5 rounded-xl font-semibold cursor-pointer"
-                style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
-              >
-                متابعة إلى المؤثرات الصوتية ←
-              </button>
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <button
+                  onClick={translateAllScenesSequentially}
+                  disabled={translatingScenes}
+                  className="px-4 py-2.5 rounded-xl border text-sm font-semibold cursor-pointer disabled:opacity-60"
+                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                >
+                  {translatingScenes && translationProgress
+                    ? `جاري الترجمة (${translationProgress.done}/${translationProgress.total})...`
+                    : 'ترجمة المشاهد'}
+                </button>
+                <button
+                  onClick={() => {
+                    stopLivePreview();
+                    setStage('sfx');
+                  }}
+                  className="px-6 py-2.5 rounded-xl font-semibold cursor-pointer"
+                  style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+                >
+                  متابعة إلى المؤثرات الصوتية ←
+                </button>
+              </div>
             </div>
 
             <div className="flex items-center justify-between gap-4 mb-4 flex-wrap">
@@ -2113,7 +2166,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-lg font-bold">تثبيت وتشغيل AutoCut v1.3.0 محلياً</h3>
+              <h3 className="text-lg font-bold">تثبيت وتشغيل AutoCut v{APP_VERSION} محلياً</h3>
               <button
                 onClick={() => setShowInstallModal(false)}
                 className="p-1.5 rounded-lg border cursor-pointer"
