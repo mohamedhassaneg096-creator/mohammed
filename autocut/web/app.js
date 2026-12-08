@@ -67,6 +67,7 @@
     liveAnimRaf: null,
     liveAnimatingSegId: null,
     liveAnimAudio: null,
+    liveAnimSfxSources: [],
     liveAnimWithAudio: false,
     sceneTranslations: {},
     sceneTranslationsLoading: false,
@@ -2100,6 +2101,17 @@
       }
       state.liveAnimAudio = null;
     }
+    if (Array.isArray(state.liveAnimSfxSources) && state.liveAnimSfxSources.length) {
+      for (const s of state.liveAnimSfxSources) {
+        try {
+          s.stop();
+          s.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      state.liveAnimSfxSources = [];
+    }
     state.liveAnimatingSegId = null;
     state.liveAnimWithAudio = false;
     const imgEl = document.getElementById("stage-preview-img");
@@ -2110,7 +2122,7 @@
     const hud = document.getElementById("live-anim-hud");
     if (hud) hud.classList.add("hidden");
     const audioBtn = document.getElementById("btn-play-motion-audio");
-    if (audioBtn) audioBtn.textContent = "▶ تشغيل بالصوت والحركة";
+    if (audioBtn) audioBtn.textContent = "▶ تشغيل مع الصوت";
   }
 
   async function playLiveMotionPreview(segId, motionCfg, durationSec, audioOpts = null) {
@@ -2123,9 +2135,12 @@
     const fx = Math.max(0, Math.min(1, Number(motionCfg?.x ?? 0.5)));
     const fy = Math.max(0, Math.min(1, Number(motionCfg?.y ?? 0.5)));
     const strengthPct = Math.max(5, Math.min(45, Number(motionCfg?.strength ?? state.motions.global_strength ?? 15)));
-    const durMs = withAudio
-      ? Math.max(400, Number(durationSec || 3.5) * 1000)
-      : Math.max(1500, Math.min(6000, Number(durationSec || 3.5) * 1000));
+    const motionDurMs = Math.max(1500, Math.min(6000, Number(durationSec || 3.5) * 1000));
+    const startSec = Math.max(0, Number(audioOpts?.startSec || 0));
+    const endSec = Math.max(startSec, Number(audioOpts?.endSec || startSec));
+    const sceneAudioDurMs = withAudio && endSec > startSec ? (endSec - startSec) * 1000 : 0;
+    const totalDurMs = withAudio ? Math.max(motionDurMs, sceneAudioDurMs) : motionDurMs;
+
     const maxScale = dir === "snap_zoom"
       ? 1 + Math.min(0.85, (strengthPct / 100) * 2.2)
       : 1 + Math.min(0.6, (strengthPct / 100) * 1.6);
@@ -2135,7 +2150,7 @@
 
     const audioBtn = document.getElementById("btn-play-motion-audio");
     if (audioBtn && withAudio) {
-      audioBtn.textContent = "■ إيقاف الصوت والحركة";
+      audioBtn.textContent = "■ إيقاف التشغيل";
     }
 
     const hud = document.getElementById("live-anim-hud");
@@ -2143,16 +2158,16 @@
     if (hud && hudTxt) {
       const mMeta = MOTION_TABS.find((t) => t.id === dir);
       const labelPrefix = withAudio ? "🔊 " : "";
-      hudTxt.textContent = `${labelPrefix}${mMeta ? mMeta.icon + " " + mMeta.label : dir} · ${(durMs / 1000).toFixed(1)}s`;
+      hudTxt.textContent = `${labelPrefix}${mMeta ? mMeta.icon + " " + mMeta.label : dir} · ${(motionDurMs / 1000).toFixed(1)}s`;
       hud.classList.remove("hidden");
     }
 
     let audioClipBaseOffset = 0;
     let audioReadyEl = null;
+    let audioClipStopAtSec = null;
 
     if (withAudio && state.project) {
       const p = state.project;
-      const startSec = Math.max(0, Number(audioOpts?.startSec || 0));
       const clipUrl = `/api/projects/${encodeURIComponent(p.id)}/audio-clips/${segId}`;
       const fullUrl = `/api/projects/${encodeURIComponent(p.id)}/audio`;
 
@@ -2186,20 +2201,76 @@
         played = await tryPlayUrl(fullUrl, startSec);
         if (played && state.liveAnimatingSegId === segId) {
           audioClipBaseOffset = startSec;
+          audioClipStopAtSec = endSec > startSec ? endSec : startSec + motionDurMs / 1000;
           audioReadyEl = played;
         }
       }
-      if (audioReadyEl && state.liveAnimatingSegId === segId) {
-        state.liveAnimAudio = audioReadyEl;
-      } else if (state.liveAnimatingSegId !== segId) {
+
+      if (state.liveAnimatingSegId !== segId) {
         if (played) {
           try { played.pause(); } catch { /* ignore */ }
         }
         return;
+      }
+      if (audioReadyEl) {
+        state.liveAnimAudio = audioReadyEl;
       } else if (!p.audio_path) {
-        toast("لا يوجد ملف صوت مرفوع للمشروع — تم عرض الحركة على مدة المشهد.", "info");
+        toast("لا يوجد ملف صوت مرفوع للمشروع — تم عرض الحركة على المدة المحددة.", "info");
+      }
+
+      // Schedule scene SFX placements overlapping [startSec, endSec] simultaneously
+      const plan = state.sfxPlan || defaultSfxPlan();
+      const sceneEndWindow = endSec > startSec ? endSec : startSec + totalDurMs / 1000;
+      const sceneSfx = (plan.placements || []).filter((pl) => {
+        const plStart = Number(pl.time_sec || 0);
+        const plEnd = plStart + Math.max(0.5, Number(pl.duration || 1.5));
+        return plEnd > startSec && plStart < sceneEndWindow;
+      });
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (sceneSfx.length && Ctx) {
+        try {
+          if (!_sfxRuntime.ctx) _sfxRuntime.ctx = new Ctx();
+          const ctx = _sfxRuntime.ctx;
+          if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+          const nowCtx = ctx.currentTime;
+          const hardCapPct = Math.min(SFX_HARD_MAX_PCT, Math.max(5, Number(plan.max_sfx_pct ?? 35)));
+          const masterRatio = Math.max(0, Math.min(1, Number(plan.master_sfx_pct ?? 25) / 100));
+          const duckRatio = plan.ducking_enabled !== false ? 0.55 : 1.0;
+          const segs = state.cuts?.segments || [];
+
+          for (const pl of sceneSfx) {
+            if (state.liveAnimatingSegId !== segId) break;
+            try {
+              const buf = await decodeSfxBufferCached(ctx, pl.sfx_id);
+              if (!buf || state.liveAnimatingSegId !== segId) continue;
+              const src = ctx.createBufferSource();
+              src.buffer = buf;
+              const gainNode = ctx.createGain();
+              const clipCap = Math.min(hardCapPct, Math.max(1, Number(pl.volume_pct ?? 25)));
+              const effLinear = Math.min(hardCapPct / 100, (clipCap / 100) * (masterRatio / 0.25));
+              const isNarrActive = segs.some(
+                (s) => Number(pl.time_sec) >= Number(s.start) && Number(pl.time_sec) <= Number(s.end)
+              );
+              gainNode.gain.value = Math.max(0.02, Math.min(0.45, effLinear * (isNarrActive ? duckRatio : 1.0)));
+              src.connect(gainNode);
+              gainNode.connect(ctx.destination);
+
+              const offsetIntoClip = Math.max(0, startSec - Number(pl.time_sec || 0));
+              const delaySec = Math.max(0, Number(pl.time_sec || 0) - startSec);
+              const maxDurForScene = Math.max(0.05, totalDurMs / 1000 - delaySec);
+              src.start(nowCtx + delaySec, offsetIntoClip, maxDurForScene);
+              state.liveAnimSfxSources.push(src);
+            } catch {
+              // ignore unplayable SFX clip safely
+            }
+          }
+        } catch {
+          // ignore WebAudio errors safely
+        }
       }
     }
+
+    if (state.liveAnimatingSegId !== segId) return;
 
     const startTs = performance.now();
     const smoothstep = (t) => t * t * (3 - 2 * t);
@@ -2210,16 +2281,21 @@
       let elapsed = now - startTs;
       if (audioReadyEl && !audioReadyEl.paused && Number.isFinite(audioReadyEl.currentTime)) {
         const audioElapsedMs = (audioReadyEl.currentTime - audioClipBaseOffset) * 1000;
-        if (audioElapsedMs >= 0) elapsed = audioElapsedMs;
+        if (audioElapsedMs >= 0 && elapsed < sceneAudioDurMs) {
+          elapsed = Math.max(elapsed, audioElapsedMs);
+        }
+        if (audioClipStopAtSec !== null && audioReadyEl.currentTime >= audioClipStopAtSec) {
+          try { audioReadyEl.pause(); } catch { /* ignore */ }
+        }
       }
-      const p = Math.min(1, Math.max(0, elapsed / durMs));
+      const p = Math.min(1, Math.max(0, elapsed / motionDurMs));
       let s = 1;
       let tx = 0;
       let ty = 0;
 
       if (dir === "snap_zoom") {
         // Fast punch-in over first ~0.55s then gentle hold/zoom
-        const snapRatio = Math.min(0.4, 550 / durMs);
+        const snapRatio = Math.min(0.4, 550 / motionDurMs);
         const e = p <= snapRatio
           ? 0.92 * easeOutCubic(p / snapRatio)
           : 0.92 + 0.08 * smoothstep((p - snapRatio) / Math.max(0.01, 1 - snapRatio));
@@ -2247,8 +2323,7 @@
 
       imgEl.style.transform = `translate3d(${tx.toFixed(2)}%, ${ty.toFixed(2)}%, 0) scale(${s.toFixed(4)})`;
 
-      const audioEnded = audioReadyEl && audioReadyEl.ended;
-      if (p < 1 && !audioEnded && state.liveAnimatingSegId === segId) {
+      if (elapsed < totalDurMs && state.liveAnimatingSegId === segId) {
         state.liveAnimRaf = requestAnimationFrame(tick);
       } else {
         stopLiveMotionPreview();
@@ -2327,13 +2402,6 @@
         </div>
       </div>
 
-      ${currItem && (capLines.arLine || capLines.origLine) ? `
-        <div class="motion-scene-caption" id="motion-scene-caption">
-          ${capLines.arLine ? `<div class="motion-caption-ar" dir="rtl">${esc(capLines.arLine)}</div>` : ""}
-          ${capLines.origLine ? `<div class="motion-caption-orig" dir="auto">${esc(capLines.origLine)}</div>` : ""}
-        </div>
-      ` : `<div class="motion-scene-caption hidden" id="motion-scene-caption"></div>`}
-
       <div class="motion-toolbar">
         <div class="segmented-tabs" role="tablist">${tabsHtml}</div>
         <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
@@ -2362,7 +2430,7 @@
           </div>
 
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <button class="btn btn-sm btn-primary" id="btn-play-motion-audio" title="تشغيل صوت الراوي مع حركة المشهد معاً">▶ تشغيل بالصوت والحركة</button>
+            <button class="btn btn-sm btn-primary" id="btn-play-motion-audio" title="تشغيل المشهد بالحركة المختارة مع الصوت والمؤثرات الصوتية">▶ تشغيل مع الصوت</button>
             <button class="btn btn-sm" id="btn-animate-scene-now">▶ تحريك المشهد</button>
             <button class="btn btn-sm" id="btn-snap-zoom-now" title="تطبيق حركة خاطفة سريعة على النقطة المحددة">⚡ حركة خاطفة</button>
             ${currAssign ? `
@@ -2412,6 +2480,13 @@
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"/></svg>
           </button>
         </div>
+
+        ${capLines.arLine || capLines.origLine ? `
+          <div class="motion-scene-caption" id="motion-scene-caption">
+            ${capLines.arLine ? `<div class="motion-caption-ar" dir="rtl">${esc(capLines.arLine)}</div>` : ""}
+            ${capLines.origLine ? `<div class="motion-caption-orig" dir="auto">${esc(capLines.origLine)}</div>` : ""}
+          </div>
+        ` : `<div class="motion-scene-caption hidden" id="motion-scene-caption"></div>`}
       ` : ""}
 
       <div class="thumb-strip" id="motion-thumb-strip">
@@ -2529,7 +2604,7 @@
             stopLiveMotionPreview();
             return;
           }
-          const dVal = Number(durSlider?.value || defaultDur);
+          const dVal = Number(durSlider?.value || currAssign?.duration || defaultDur);
           if (!assignments[sidKey]) {
             assignments[sidKey] = {
               type: state.motionTab || "zoom_in",
@@ -2546,12 +2621,10 @@
           const sceneSeg = (state.cuts?.segments || []).find((s) => Number(s.id) === Number(currItem.segment_id));
           const startSec = Number(currItem.start ?? sceneSeg?.start ?? 0);
           const endSec = Number(currItem.end ?? sceneSeg?.end ?? (startSec + Number(currItem.duration || dVal)));
-          const sceneDur = Math.max(0.4, Number(currItem.duration || (endSec - startSec) || dVal));
-          playLiveMotionPreview(currItem.segment_id, assignments[sidKey], sceneDur, {
+          playLiveMotionPreview(currItem.segment_id, assignments[sidKey], dVal, {
             withAudio: true,
             startSec,
             endSec,
-            durationSec: sceneDur,
           });
         };
       }

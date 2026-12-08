@@ -102,18 +102,51 @@ try {
     throw new Error(`Free-order jump did not land on scene #5: ${selectedLabel}`);
   }
 
-  // Verify bilingual plain caption above motion controls (Arabic top + English bottom, no extra widgets inside)
+  // Verify bilingual plain caption sits BELOW the scene preview image (Arabic top + original bottom, no extra widgets inside)
   const capAr = (await page.locator('#motion-scene-caption .motion-caption-ar').textContent() || '').trim();
   const capOrig = (await page.locator('#motion-scene-caption .motion-caption-orig').textContent() || '').trim();
   const capExtraControls = await page.locator('#motion-scene-caption button, #motion-scene-caption input').count();
-  console.log('Stage 4 caption:', { capAr, capOrig, capExtraControls });
-  if (!capAr || !capOrig || capExtraControls !== 0) {
-    throw new Error(`Invalid Stage 4 bilingual caption: ar=${capAr}, orig=${capOrig}, extra=${capExtraControls}`);
+  const posCheck = await page.evaluate(() => {
+    const stage = document.querySelector('.motion-stage-wrap')?.getBoundingClientRect();
+    const cap = document.getElementById('motion-scene-caption')?.getBoundingClientRect();
+    return { stageBottom: stage?.bottom || 0, capTop: cap?.top || 0 };
+  });
+  console.log('Stage 4 caption:', { capAr, capOrig, capExtraControls, posCheck });
+  if (!capAr || !capOrig || capExtraControls !== 0 || posCheck.capTop < posCheck.stageBottom - 2) {
+    throw new Error(`Invalid Stage 4 bilingual caption: ar=${capAr}, orig=${capOrig}, extra=${capExtraControls}, pos=${JSON.stringify(posCheck)}`);
   }
 
-  // Click Instant Audio+Motion Preview ("▶ تشغيل بالصوت والحركة"), Instant Preview ("▶ تحريك المشهد"), and Snap Zoom ("⚡ حركة خاطفة")
+  // Click Instant Audio+Motion Preview ("▶ تشغيل مع الصوت"), verify toggle stop, then scene-switch stop, then existing buttons
+  const playAudioText = (await page.textContent('#btn-play-motion-audio') || '').trim();
+  if (!playAudioText.includes('تشغيل مع الصوت')) {
+    throw new Error(`Expected button label تشغيل مع الصوت, got: ${playAudioText}`);
+  }
   await page.click('#btn-play-motion-audio');
-  await page.waitForTimeout(300);
+  await page.waitForTimeout(200);
+  const playingLabel = (await page.textContent('#btn-play-motion-audio') || '').trim();
+  if (!playingLabel.includes('إيقاف التشغيل')) {
+    throw new Error(`Expected active toggle label إيقاف التشغيل, got: ${playingLabel}`);
+  }
+  // Toggle off by clicking again
+  await page.click('#btn-play-motion-audio');
+  await page.waitForTimeout(150);
+  const stoppedLabel = (await page.textContent('#btn-play-motion-audio') || '').trim();
+  if (!stoppedLabel.includes('تشغيل مع الصوت')) {
+    throw new Error(`Expected stopped toggle label تشغيل مع الصوت, got: ${stoppedLabel}`);
+  }
+
+  // Start again and switch scene -> must stop audio & motion immediately
+  await page.click('#btn-play-motion-audio');
+  await page.waitForTimeout(200);
+  await page.click('#btn-prev-img');
+  await page.waitForTimeout(200);
+  const afterSwitchLabel = (await page.textContent('#btn-play-motion-audio') || '').trim();
+  if (!afterSwitchLabel.includes('تشغيل مع الصوت')) {
+    throw new Error(`Expected scene switch to stop audio+motion, got: ${afterSwitchLabel}`);
+  }
+  await lastThumb.click();
+  await page.waitForTimeout(200);
+
   await page.click('#btn-animate-scene-now');
   await page.waitForTimeout(250);
   await page.click('#btn-snap-zoom-now');

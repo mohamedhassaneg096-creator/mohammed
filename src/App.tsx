@@ -31,7 +31,8 @@ import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { SfxStage } from './components/SfxStage';
 import { decodeAudioFileToBuffer, encodeAudioBufferSliceToWav } from './utils/audioSlice';
 import { loadWorkspaceIDB, saveWorkspaceIDB } from './utils/idbStorage';
-import { clampSfxPlan, defaultSfxPlan, loadSfxAiSettings, SfxPlan } from './utils/sfxStore';
+import { computeSfxGainLinear } from './utils/sfxAudioEngine';
+import { clampSfxPlan, defaultSfxPlan, getSfxBlobIDB, loadSfxAiSettings, SfxPlan } from './utils/sfxStore';
 
 type Stage = 'inputs' | 'cuts' | 'scenes' | 'motion' | 'sfx' | 'export';
 type MotionType = 'zoom_in' | 'zoom_out' | 'left' | 'right' | 'snap_zoom';
@@ -267,6 +268,9 @@ export default function App() {
   const [liveTransform, setLiveTransform] = useState('scale(1) translate3d(0%, 0%, 0)');
   const previewRafRef = useRef<number | null>(null);
   const previewAudioRef = useRef<{ audio: HTMLAudioElement; revokeUrl: string | null } | null>(null);
+  const previewAudioCtxRef = useRef<AudioContext | null>(null);
+  const previewSfxSourcesRef = useRef<AudioBufferSourceNode[]>([]);
+  const previewRunIdRef = useRef(0);
   const attemptedTranslationKeysRef = useRef<Set<string>>(new Set());
 
   // Bottom thumbnail auto-scroll refs
@@ -442,6 +446,15 @@ export default function App() {
         }
         previewAudioRef.current = null;
       }
+      for (const s of previewSfxSourcesRef.current) {
+        try {
+          s.stop();
+          s.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      previewSfxSourcesRef.current = [];
     };
   }, []);
 
@@ -467,6 +480,7 @@ export default function App() {
     : -1;
 
   const stopLivePreview = () => {
+    previewRunIdRef.current += 1;
     if (previewRafRef.current) {
       cancelAnimationFrame(previewRafRef.current);
       previewRafRef.current = null;
@@ -482,6 +496,15 @@ export default function App() {
       }
       previewAudioRef.current = null;
     }
+    for (const src of previewSfxSourcesRef.current) {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+    previewSfxSourcesRef.current = [];
     setLivePreviewSegId(null);
     setLivePreviewWithAudio(false);
     setLivePreviewElapsed(0);
@@ -496,16 +519,16 @@ export default function App() {
     if (!activeImage) return;
     const targetSegId = activeImage.id;
     stopLivePreview();
+    const runId = previewRunIdRef.current;
 
     const assigned = assignments[targetSegId];
     const mType: MotionType = overrideType ?? assigned?.type ?? motionTab;
     const fx = overrideFocus?.x ?? assigned?.x ?? 0.5;
     const fy = overrideFocus?.y ?? assigned?.y ?? 0.5;
     const strength = (assigned?.strength ?? globalStrength) / 100;
+    const motionDur = Math.max(2.0, Math.min(6.0, assigned?.duration ?? motionDuration));
     const sceneSliceDur = Math.max(0.4, activeImage.end - activeImage.start);
-    const dur = withAudio
-      ? sceneSliceDur
-      : Math.max(2.0, Math.min(6.0, assigned?.duration ?? motionDuration));
+    const totalDur = withAudio ? Math.max(motionDur, sceneSliceDur) : motionDur;
     const useEase = assigned?.ease ?? true;
 
     let audioEl: HTMLAudioElement | null = null;
@@ -521,6 +544,58 @@ export default function App() {
       audioEl = new Audio(clipUrl);
       previewAudioRef.current = { audio: audioEl, revokeUrl };
       audioEl.play().catch(() => {});
+
+      // Play scene SFX placements overlapping [activeImage.start, activeImage.end] in sync
+      const segStart = activeImage.start;
+      const segEnd = activeImage.end;
+      const sceneSfx = sfxPlan.placements.filter((pl) => {
+        const plEnd = pl.timeSec + Math.max(0.5, pl.duration || 1.5);
+        return plEnd > segStart && pl.timeSec < segEnd;
+      });
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (sceneSfx.length > 0 && Ctx) {
+        (async () => {
+          try {
+            if (!previewAudioCtxRef.current) previewAudioCtxRef.current = new Ctx();
+            const ctx = previewAudioCtxRef.current;
+            if (ctx.state === 'suspended') await ctx.resume().catch(() => {});
+            const nowCtx = ctx.currentTime;
+            for (const pl of sceneSfx) {
+              if (previewRunIdRef.current !== runId) break;
+              try {
+                const blob = await getSfxBlobIDB(pl.sfxId);
+                if (!blob || previewRunIdRef.current !== runId) continue;
+                const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+                if (previewRunIdRef.current !== runId) continue;
+                const src = ctx.createBufferSource();
+                src.buffer = decoded;
+                const isSpeaking = segments.some((s) => pl.timeSec >= s.start && pl.timeSec <= s.end);
+                const gainNode = ctx.createGain();
+                gainNode.gain.value = computeSfxGainLinear(
+                  pl.volumePct,
+                  sfxPlan.masterSfxPct,
+                  sfxPlan.maxSfxPct,
+                  sfxPlan.duckingEnabled,
+                  isSpeaking
+                );
+                src.connect(gainNode);
+                gainNode.connect(ctx.destination);
+                const offsetIntoClip = Math.max(0, segStart - pl.timeSec);
+                const delaySec = Math.max(0, pl.timeSec - segStart);
+                const maxDurForScene = Math.max(0.05, totalDur - delaySec);
+                src.start(nowCtx + delaySec, offsetIntoClip, maxDurForScene);
+                previewSfxSourcesRef.current.push(src);
+              } catch {
+                // Skip unplayable SFX clip safely
+              }
+            }
+          } catch {
+            // Ignore WebAudio errors safely
+          }
+        })();
+      }
     }
 
     setLivePreviewSegId(targetSegId);
@@ -528,11 +603,14 @@ export default function App() {
     const startTs = performance.now();
 
     const step = (now: number) => {
+      if (previewRunIdRef.current !== runId) return;
       let elapsedSec = (now - startTs) / 1000;
       if (audioEl && !audioEl.paused && Number.isFinite(audioEl.currentTime) && audioEl.currentTime > 0) {
-        elapsedSec = audioEl.currentTime;
+        if (elapsedSec < sceneSliceDur) {
+          elapsedSec = Math.max(elapsedSec, audioEl.currentTime);
+        }
       }
-      const u = Math.min(1, elapsedSec / dur);
+      const u = Math.min(1, elapsedSec / motionDur);
       const t = mType === 'snap_zoom' ? snapCurve(u) : useEase ? easeOutCubic(u) : u;
 
       const maxScale = mType === 'snap_zoom' ? 1.24 + strength * 0.55 : 1 + strength * 0.72;
@@ -558,13 +636,12 @@ export default function App() {
         panY = (0.5 - fy) * 8;
       }
 
-      setLivePreviewElapsed(Math.min(dur, elapsedSec));
+      setLivePreviewElapsed(Math.min(totalDur, elapsedSec));
       setLiveTransform(
         `translate3d(${panX.toFixed(2)}%, ${panY.toFixed(2)}%, 0) scale(${scale.toFixed(4)})`
       );
 
-      const audioEnded = audioEl ? audioEl.ended : false;
-      if (u < 1 && !audioEnded) {
+      if (elapsedSec < totalDur) {
         previewRafRef.current = requestAnimationFrame(step);
       } else {
         previewRafRef.current = null;
@@ -1568,48 +1645,6 @@ export default function App() {
               </button>
             </div>
 
-            {activeImage && (() => {
-              const rawSrc = (activeImage.text || activeImage.matchedText || '').trim();
-              const cached = sceneTranslations[activeImage.id];
-              const hasArabic = /[\u0600-\u06FF]/.test(rawSrc);
-              const arText =
-                cached && cached.source === rawSrc
-                  ? cached.ar
-                  : hasArabic
-                    ? rawSrc
-                    : translatingScenes
-                      ? 'جاري الترجمة...'
-                      : '';
-              const origText =
-                cached && cached.source === rawSrc
-                  ? hasArabic
-                    ? cached.en
-                    : rawSrc || cached.en
-                  : hasArabic
-                    ? cached?.en || ''
-                    : rawSrc;
-
-              if (!arText && !origText) return null;
-              return (
-                <div
-                  data-testid="motion-scene-caption"
-                  className="rounded-xl border px-4 py-3 mb-4 space-y-1"
-                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                >
-                  {arText && (
-                    <div className="text-base font-semibold leading-relaxed" dir="rtl">
-                      {arText}
-                    </div>
-                  )}
-                  {origText && (
-                    <div className="text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }} dir="auto">
-                      {origText}
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-
             <div className="flex items-center justify-between gap-4 mb-4 flex-wrap">
               <div
                 className="inline-flex flex-wrap p-1 rounded-xl border gap-1"
@@ -1644,7 +1679,16 @@ export default function App() {
                     min={5}
                     max={40}
                     value={globalStrength}
-                    onChange={(e) => setGlobalStrength(Number(e.target.value))}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setGlobalStrength(v);
+                      if (activeImage && assignments[activeImage.id]) {
+                        setAssignments((prev) => ({
+                          ...prev,
+                          [activeImage.id]: { ...prev[activeImage.id], strength: v },
+                        }));
+                      }
+                    }}
                   />
                   <span className="font-mono tabular-nums">{globalStrength}%</span>
                 </label>
@@ -1657,7 +1701,16 @@ export default function App() {
                     max={6}
                     step={0.5}
                     value={motionDuration}
-                    onChange={(e) => setMotionDuration(Number(e.target.value))}
+                    onChange={(e) => {
+                      const d = Number(e.target.value);
+                      setMotionDuration(d);
+                      if (activeImage && assignments[activeImage.id]) {
+                        setAssignments((prev) => ({
+                          ...prev,
+                          [activeImage.id]: { ...prev[activeImage.id], duration: d },
+                        }));
+                      }
+                    }}
                   />
                   <span className="font-mono tabular-nums">{motionDuration.toFixed(1)}ث</span>
                 </label>
@@ -1692,7 +1745,7 @@ export default function App() {
                           className="px-3 py-1 rounded-lg bg-slate-700 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
                         >
                           <Square className="w-3 h-3" />
-                          إيقاف الصوت والحركة ({livePreviewElapsed.toFixed(1)}ث)
+                          إيقاف التشغيل ({livePreviewElapsed.toFixed(1)}ث)
                         </button>
                       ) : (
                         <button
@@ -1701,7 +1754,7 @@ export default function App() {
                           style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
                         >
                           <Play className="w-3 h-3" />
-                          تشغيل بالصوت والحركة
+                          تشغيل مع الصوت
                         </button>
                       )}
 
@@ -1782,7 +1835,10 @@ export default function App() {
                       <div className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-md bg-black/70 text-white text-[11px] font-mono tabular-nums pointer-events-none">
                         {livePreviewWithAudio ? '🔊 صوت + حركة' : '▶ عرض مباشر'} · {livePreviewElapsed.toFixed(1)} /{' '}
                         {(livePreviewWithAudio
-                          ? Math.max(0.4, activeImage.end - activeImage.start)
+                          ? Math.max(
+                              Math.max(2.0, Math.min(6.0, assignments[activeImage.id]?.duration ?? motionDuration)),
+                              Math.max(0.4, activeImage.end - activeImage.start)
+                            )
                           : Math.max(2.0, Math.min(6.0, assignments[activeImage.id]?.duration ?? motionDuration))
                         ).toFixed(1)}ث
                       </div>
@@ -1814,6 +1870,48 @@ export default function App() {
                 </button>
               </div>
             )}
+
+            {activeImage && (() => {
+              const rawSrc = (activeImage.text || activeImage.matchedText || '').trim();
+              const cached = sceneTranslations[activeImage.id];
+              const hasArabic = /[\u0600-\u06FF]/.test(rawSrc);
+              const arText =
+                cached && cached.source === rawSrc
+                  ? cached.ar
+                  : hasArabic
+                    ? rawSrc
+                    : translatingScenes
+                      ? 'جاري الترجمة...'
+                      : '';
+              const origText =
+                cached && cached.source === rawSrc
+                  ? hasArabic
+                    ? cached.en
+                    : rawSrc || cached.en
+                  : hasArabic
+                    ? cached?.en || ''
+                    : rawSrc;
+
+              if (!arText && !origText) return null;
+              return (
+                <div
+                  data-testid="motion-scene-caption"
+                  className="rounded-xl border px-4 py-3 mb-4 space-y-1"
+                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                >
+                  {arText && (
+                    <div className="text-base font-semibold leading-relaxed" dir="rtl">
+                      {arText}
+                    </div>
+                  )}
+                  {origText && (
+                    <div className="text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }} dir="auto">
+                      {origText}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Auto-scrolling Bottom Thumbnail Strip with Clear Animated Badges */}
             <div
