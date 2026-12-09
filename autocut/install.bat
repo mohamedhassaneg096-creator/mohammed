@@ -3,86 +3,157 @@ chcp 65001 >nul
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
+set "NO_LAUNCH=0"
+if /i "%~1"=="--no-launch" set "NO_LAUNCH=1"
+
 echo ==================================================
-echo   AutoCut - Local Offline Setup (Windows CPU)
+echo   AutoCut - Smart Local Discovery ^& Setup (Windows)
 echo ==================================================
 echo.
 
-REM 1. Check Python 3.11+
+REM --------------------------------------------------
+REM 1. Search device for an existing Python 3.10+ interpreter
+REM --------------------------------------------------
+set "SYS_PY="
+
+if exist ".venv\Scripts\python.exe" (
+    set "SYS_PY=%~dp0.venv\Scripts\python.exe"
+    goto :py_found
+)
+
 where python >nul 2>&1
-if errorlevel 1 (
-    echo [ERROR] Python is not installed or not in PATH.
+if not errorlevel 1 (
+    for /f "delims=" %%p in ('where python 2^>nul') do (
+        if not defined SYS_PY (
+            echo %%p | findstr /i "WindowsApps" >nul
+            if errorlevel 1 set "SYS_PY=%%p"
+        )
+    )
+)
+if defined SYS_PY goto :py_found
+
+where py >nul 2>&1
+if not errorlevel 1 (
+    for /f "delims=" %%p in ('py -3 -c "import sys; print(sys.executable)" 2^>nul') do (
+        if exist "%%p" set "SYS_PY=%%p"
+    )
+)
+if defined SYS_PY goto :py_found
+
+for %%R in ("%LocalAppData%\Programs\Python" "%ProgramFiles%") do (
+    if exist "%%~R" (
+        for /d %%D in ("%%~R\Python3*") do (
+            if not defined SYS_PY if exist "%%~D\python.exe" set "SYS_PY=%%~D\python.exe"
+        )
+    )
+)
+if not defined SYS_PY if exist "%USERPROFILE%\scoop\shims\python.exe" set "SYS_PY=%USERPROFILE%\scoop\shims\python.exe"
+if not defined SYS_PY if exist "%USERPROFILE%\miniconda3\python.exe" set "SYS_PY=%USERPROFILE%\miniconda3\python.exe"
+if not defined SYS_PY if exist "%USERPROFILE%\anaconda3\python.exe" set "SYS_PY=%USERPROFILE%\anaconda3\python.exe"
+if defined SYS_PY goto :py_found
+
+echo [SCAN] Python not found yet. Attempting automatic install via winget...
+where winget >nul 2>&1
+if not errorlevel 1 (
+    winget install -e --id Python.Python.3.11 --accept-package-agreements --accept-source-agreements
+    for %%R in ("%LocalAppData%\Programs\Python" "%ProgramFiles%") do (
+        if exist "%%~R" (
+            for /d %%D in ("%%~R\Python3*") do (
+                if not defined SYS_PY if exist "%%~D\python.exe" set "SYS_PY=%%~D\python.exe"
+            )
+        )
+    )
+)
+
+if not defined SYS_PY (
+    echo [ERROR] Python 3.11+ was not found on this device.
     echo Please install Python 3.11+ from https://www.python.org/downloads/ and check "Add Python to PATH".
     pause
     exit /b 1
 )
 
-for /f "tokens=2 delims= " %%v in ('python --version 2^>^&1') do set PY_VER=%%v
-echo [OK] Found Python %PY_VER%
+:py_found
+for /f "tokens=2 delims= " %%v in ('"%SYS_PY%" --version 2^>^&1') do set "PY_VER=%%v"
+echo [OK] Using Python %PY_VER% (%SYS_PY%)
 
-REM 2. Create virtual environment
-if not exist ".venv" (
-    echo [1/4] Creating Python virtual environment...
-    python -m venv .venv
-    if errorlevel 1 (
-        echo [ERROR] Failed to create virtual environment.
-        pause
-        exit /b 1
+REM --------------------------------------------------
+REM 2. Create/reuse .venv with --system-site-packages so existing Python libs are reused
+REM --------------------------------------------------
+set "PY_EXE=%SYS_PY%"
+if not exist ".venv\Scripts\python.exe" (
+    echo [1/4] Preparing .venv environment (reusing already-installed system libraries)...
+    "%SYS_PY%" -m venv --system-site-packages .venv
+    if exist ".venv\Scripts\python.exe" (
+        set "PY_EXE=%~dp0.venv\Scripts\python.exe"
+    ) else (
+        echo [WARN] Could not create .venv; continuing directly with %SYS_PY%.
     )
 ) else (
     echo [1/4] Virtual environment already exists.
+    set "PY_EXE=%~dp0.venv\Scripts\python.exe"
 )
 
-call ".venv\Scripts\activate.bat"
+REM --------------------------------------------------
+REM 3. Full local scan first (no unnecessary downloads)
+REM --------------------------------------------------
+echo [2/4] Scanning PC for Python packages, FFmpeg, FFprobe, and UI fonts...
+"%PY_EXE%" -m app.tools_discovery --scan --base-dir "%~dp0"
 
-REM 3. Install Python dependencies (local external-transcript workflow)
-echo [2/4] Installing Python packages (FastAPI, rapidfuzz, OpenCV, Pillow)...
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+"%PY_EXE%" -m app.tools_discovery --install-missing-pip --base-dir "%~dp0"
 if errorlevel 1 (
-    echo [ERROR] Failed to install Python requirements. Check your internet connection during first install.
+    echo [ERROR] Failed installing missing Python packages. Check your internet connection.
     pause
     exit /b 1
 )
 
-REM 4. Check FFmpeg
-echo [3/4] Checking FFmpeg...
-where ffmpeg >nul 2>&1
-if errorlevel 1 (
-    echo [WARNING] FFmpeg was not found in PATH.
+REM --------------------------------------------------
+REM 4. FFmpeg & FFprobe discovery -> install ONLY if genuinely missing
+REM --------------------------------------------------
+echo [3/4] Checking FFmpeg ^& FFprobe across device paths...
+"%PY_EXE%" -m app.tools_discovery --check-ffmpeg --base-dir "%~dp0"
+if errorlevel 2 (
+    echo [INSTALL] FFmpeg/FFprobe missing. Installing via winget (Gyan.FFmpeg)...
     where winget >nul 2>&1
     if not errorlevel 1 (
-        echo Attempting to install FFmpeg via winget...
         winget install -e --id Gyan.FFmpeg --accept-package-agreements --accept-source-agreements
+        "%PY_EXE%" -m app.tools_discovery --check-ffmpeg --base-dir "%~dp0"
     ) else (
-        echo Please install FFmpeg manually: winget install Gyan.FFmpeg
+        echo [WARN] winget not available. Install FFmpeg manually: winget install Gyan.FFmpeg
     )
-) else (
-    for /f "tokens=1-3" %%a in ('ffmpeg -version ^| findstr /b "ffmpeg version"') do echo [OK] %%a %%b %%c
 )
 
-REM 5. Download offline Arabic & Monospace fonts into web/fonts/
-echo [4/4] Downloading offline Arabic UI fonts (IBM Plex Sans Arabic)...
-if not exist "web\fonts" mkdir "web\fonts"
+REM --------------------------------------------------
+REM 5. Download ONLY missing offline Arabic fonts
+REM --------------------------------------------------
+echo [4/4] Checking offline Arabic UI fonts...
+"%PY_EXE%" -m app.tools_discovery --download-missing-fonts --base-dir "%~dp0"
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ProgressPreference = 'SilentlyContinue';" ^
-  "$fonts = @{" ^
-  "  'IBMPlexSansArabic-Regular.woff2' = 'https://cdn.jsdelivr.net/gh/IBM/plex@master/IBM-Plex-Sans-Arabic/fonts/complete/woff2/IBMPlexSansArabic-Regular.woff2';" ^
-  "  'IBMPlexSansArabic-Medium.woff2' = 'https://cdn.jsdelivr.net/gh/IBM/plex@master/IBM-Plex-Sans-Arabic/fonts/complete/woff2/IBMPlexSansArabic-Medium.woff2';" ^
-  "  'IBMPlexSansArabic-SemiBold.woff2' = 'https://cdn.jsdelivr.net/gh/IBM/plex@master/IBM-Plex-Sans-Arabic/fonts/complete/woff2/IBMPlexSansArabic-SemiBold.woff2';" ^
-  "  'IBMPlexSansArabic-Bold.woff2' = 'https://cdn.jsdelivr.net/gh/IBM/plex@master/IBM-Plex-Sans-Arabic/fonts/complete/woff2/IBMPlexSansArabic-Bold.woff2'" ^
-  "};" ^
-  "foreach ($k in $fonts.Keys) {" ^
-  "  $dest = Join-Path 'web\fonts' $k;" ^
-  "  if (-not (Test-Path $dest)) {" ^
-  "    try { Invoke-WebRequest -Uri $fonts[$k] -OutFile $dest -TimeoutSec 20; Write-Host ('  [OK] ' + $k) }" ^
-  "    catch { Write-Host ('  [WARN] Could not download ' + $k + ' - will fallback to Segoe UI / Tahoma') }" ^
-  "  }" ^
-  "}"
+REM --------------------------------------------------
+REM 6. Bind all discovered tools into settings.json & launch if ready
+REM --------------------------------------------------
+echo.
+"%PY_EXE%" -m app.tools_discovery --bind --base-dir "%~dp0"
+if errorlevel 2 (
+    echo.
+    echo [WARN] Setup finished, but FFmpeg/FFprobe or required packages are still missing.
+    echo Install FFmpeg ^(winget install Gyan.FFmpeg^) then double-click run.bat.
+    pause
+    exit /b 1
+)
 
 echo.
 echo ==================================================
-echo   Installation complete! Double-click run.bat to start AutoCut.
+echo   AutoCut is ready and all tools are bound!
 echo ==================================================
-pause
+if "%NO_LAUNCH%"=="1" exit /b 0
+
+echo Starting AutoCut on http://127.0.0.1:8000 ...
+start "" cmd /c "timeout /t 2 /nobreak >nul && start http://127.0.0.1:8000"
+"%PY_EXE%" launcher.py
+if errorlevel 1 (
+    echo.
+    echo [ERROR] AutoCut server stopped unexpectedly. Check logs\app.log for details.
+    pause
+    exit /b 1
+)
+exit /b 0

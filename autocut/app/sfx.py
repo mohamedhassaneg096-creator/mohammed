@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .project import BASE_DIR, _atomic_write_json, _read_json, file_sha256, get_project_dir, logger
 from .render import get_resource_profile
+from .tools_discovery import get_ffmpeg_bin
 from .transcribe import probe_media_duration
 
 SFX_LIBRARY_DIR = BASE_DIR / "sfx_library"
@@ -462,10 +463,11 @@ def mix_narration_with_sfx(
         valid_items.append((pl, spath, gain))
 
     out_audio_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = get_ffmpeg_bin()
     if not valid_items:
         # No active audible SFX; convert/copy narration cleanly
         cmd = [
-            "ffmpeg", "-y", *thread_args,
+            ffmpeg_bin, "-y", *thread_args,
             "-i", str(narration_path),
             "-c:a", "aac", "-b:a", "192k",
             str(out_audio_path),
@@ -487,7 +489,7 @@ def mix_narration_with_sfx(
             batch = valid_items[b_idx : b_idx + batch_size]
             batch_wav = tmp_dir / f"sfx_batch_{b_idx // batch_size}.wav"
 
-            cmd: List[str] = ["ffmpeg", "-y", *thread_args, "-f", "lavfi", "-t", f"{narr_dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+            cmd: List[str] = [ffmpeg_bin, "-y", *thread_args, "-f", "lavfi", "-t", f"{narr_dur:.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
             filters: List[str] = ["[0:a]aformat=sample_rates=44100:channel_layouts=stereo[base]"]
             mix_labels = ["[base]"]
 
@@ -518,7 +520,7 @@ def mix_narration_with_sfx(
             sfx_bus_path = batch_files[0]
         else:
             sfx_bus_path = tmp_dir / "sfx_bus_all.wav"
-            cmd_b = ["ffmpeg", "-y", *thread_args]
+            cmd_b = [ffmpeg_bin, "-y", *thread_args]
             b_labels = []
             for i, bf in enumerate(batch_files):
                 cmd_b.extend(["-i", str(bf)])
@@ -551,7 +553,7 @@ def mix_narration_with_sfx(
 
         tmp_out = out_audio_path.with_suffix(".tmp.m4a")
         cmd_mix = [
-            "ffmpeg", "-y", *thread_args,
+            ffmpeg_bin, "-y", *thread_args,
             "-i", str(narration_path),
             "-i", str(sfx_bus_path),
             "-filter_complex", filter_final,

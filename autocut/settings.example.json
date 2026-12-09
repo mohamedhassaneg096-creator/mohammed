@@ -19,5 +19,13 @@
     "auto_slice_audio": true,
     "theme": "blue_night",
     "aspect_preset": "16:9"
+  },
+  "tools": {
+    "ffmpeg_path": "",
+    "ffprobe_path": "",
+    "python_path": "",
+    "vibe_path": "",
+    "auto_discovered": true,
+    "last_scan_at": ""
   }
 }

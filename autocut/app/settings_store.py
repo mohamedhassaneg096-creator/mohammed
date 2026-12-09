@@ -29,6 +29,14 @@ DEFAULT_GLOBAL_SETTINGS: Dict[str, Any] = {
         "connected": False,
         "last_tested_at": "",
     },
+    "tools": {
+        "ffmpeg_path": "",
+        "ffprobe_path": "",
+        "python_path": "",
+        "vibe_path": "",
+        "auto_discovered": False,
+        "last_scan_at": "",
+    },
 }
 
 _TOKEN_PATTERNS = [
@@ -56,10 +64,13 @@ def load_global_settings(settings_file: Optional[Path] = None) -> Dict[str, Any]
     merged_defaults.update(raw.get("defaults") or {})
     merged_ai = dict(DEFAULT_GLOBAL_SETTINGS["ai_sfx"])
     merged_ai.update(raw.get("ai_sfx") or {})
+    merged_tools = dict(DEFAULT_GLOBAL_SETTINGS["tools"])
+    merged_tools.update(raw.get("tools") or {})
     return {
         "update_source": merged_source,
         "defaults": merged_defaults,
         "ai_sfx": merged_ai,
+        "tools": merged_tools,
     }
 
 
@@ -95,6 +106,14 @@ def save_global_settings(updates: Dict[str, Any], settings_file: Optional[Path] 
             else:
                 ai[k] = str(v or "").strip()
         current["ai_sfx"] = ai
+    if "tools" in updates and isinstance(updates["tools"], dict):
+        t = dict(current["tools"])
+        for k, v in updates["tools"].items():
+            if k == "auto_discovered":
+                t[k] = bool(v)
+            else:
+                t[k] = str(v or "").strip()
+        current["tools"] = t
     _atomic_write_json(path, current)
     return current
 
@@ -123,6 +142,7 @@ def get_public_global_settings(settings_file: Optional[Path] = None) -> Dict[str
         "update_source": src,
         "defaults": data["defaults"],
         "ai_sfx": ai,
+        "tools": data["tools"],
     }
 
 
@@ -164,12 +184,14 @@ def build_problem_report(
     lfile = log_file or LOG_FILE
     pub = get_public_global_settings(settings_file)
     src = pub["update_source"]
+    tools_info = pub.get("tools") or {}
     lines = [
         "=== AutoCut Problem Report ===",
         f"App Version: {get_app_version(bdir)}",
         f"OS: {platform.system()} {platform.release()} ({platform.machine()})",
-        f"Python: {sys.version.split()[0]}",
-        f"FFmpeg OK: {health.get('ffmpeg_ok')} ({health.get('ffmpeg_version', '')})",
+        f"Python: {sys.version.split()[0]} ({tools_info.get('python_path') or sys.executable})",
+        f"FFmpeg OK: {health.get('ffmpeg_ok')} ({health.get('ffmpeg_version', '')}) [{tools_info.get('ffmpeg_path') or health.get('ffmpeg_path') or 'PATH'}]",
+        f"FFprobe Path: {tools_info.get('ffprobe_path') or health.get('ffprobe_path') or 'PATH'}",
         "Transcription Mode: external import only (JSON/SRT/VTT)",
         f"rapidfuzz OK: {health.get('rapidfuzz_ok')}",
         f"Update Repo: {src.get('repo') or '(not configured)'} [branch={src.get('branch')}, subfolder={src.get('subfolder')}, token_configured={src.get('has_token')}]",

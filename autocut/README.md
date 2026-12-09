@@ -1,16 +1,14 @@
-# AutoCut — Local Semi-Automatic Video Assembly Tool (v1.2.0 · Windows CPU)
+# AutoCut — Local Semi-Automatic Video Assembly Tool (v1.4.2 · Windows CPU)
 
 AutoCut assembles a horizontal 16:9 MP4 video from one untouched narration audio track, an **externally imported transcript** (JSON / SRT / VTT from **Vibe** or whisper.cpp), numbered text cues (`1..N`), and a folder of numbered images and/or videos — running **100% locally and offline on Windows CPU** with zero paid APIs or in-app transcription overhead.
 
 ## Quick Start (Windows 10/11)
 
-1. Double-click **`install.bat`**:
-   - Creates `.venv` (Python 3.11+ required).
-   - Installs FastAPI, Uvicorn, `rapidfuzz`, OpenCV, and Pillow (no heavy Whisper/CTranslate2 packages).
-   - Verifies FFmpeg (attempts `winget install Gyan.FFmpeg` if missing).
-   - Downloads offline Arabic font files (`IBM Plex Sans Arabic`) into `web/fonts/`.
-2. Double-click **`run.bat`**:
-   - Starts the local server bound strictly to `http://127.0.0.1:8000` and opens your browser.
+1. Double-click **`install.bat`** (or **`run.bat`** directly):
+   - Searches your Windows PC first for existing Python, installed libraries, FFmpeg/FFprobe (across `PATH`, WinGet, Scoop, Chocolatey, `C:\ffmpeg\bin`, `Program Files`, etc.), and cached Arabic fonts.
+   - Reuses existing system Python packages (`--system-site-packages` `.venv`) and installs/downloads **only** what is genuinely missing.
+   - Binds discovered tool paths automatically in `settings.json` and launches AutoCut immediately when ready.
+2. On subsequent runs, double-click **`run.bat`** to start the local server (`http://127.0.0.1:8000`) and open your browser.
 
 ## Recommended Workflow with Vibe (External Transcription)
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .project import logger
+from .tools_discovery import get_ffmpeg_bin
 
 VALID_DIRECTIONS = ("zoom_in", "zoom_out", "left", "right", "snap_zoom")
 
@@ -262,7 +263,7 @@ def render_image_motion_clip(
     if not motion or not motion.get("type"):
         vf = f"{fit_filter},fps={fps},format=yuv420p"
         cmd = [
-            "ffmpeg", "-y",
+            get_ffmpeg_bin(), "-y",
             *thread_args,
             "-loop", "1",
             "-i", str(src_image),
@@ -314,7 +315,7 @@ def render_image_motion_clip(
         f"format=yuv420p"
     )
     cmd = [
-        "ffmpeg", "-y",
+        get_ffmpeg_bin(), "-y",
         *thread_args,
         "-i", str(src_image),
         "-vf", vf,
@@ -354,8 +355,9 @@ def render_image_motion_opencv(
     base_png = out_clip.with_suffix(".base.png")
     base_w, base_h = width * 2, height * 2
     fit_filter = build_background_fit_filter(base_w, base_h, background_fill)
+    ffmpeg_bin = get_ffmpeg_bin()
     prep = subprocess.run(
-        ["ffmpeg", "-y", "-i", str(src_image), "-vf", fit_filter, "-frames:v", "1", str(base_png)],
+        [ffmpeg_bin, "-y", "-i", str(src_image), "-vf", fit_filter, "-frames:v", "1", str(base_png)],
         capture_output=True, text=True,
     )
     if prep.returncode != 0:
@@ -384,7 +386,7 @@ def render_image_motion_opencv(
     thread_args = ["-threads", str(ffmpeg_threads)] if ffmpeg_threads and ffmpeg_threads > 0 else []
     out_clip.parent.mkdir(parents=True, exist_ok=True)
     ff_cmd = [
-        "ffmpeg", "-y",
+        ffmpeg_bin, "-y",
         *thread_args,
         "-f", "rawvideo",
         "-vcodec", "rawvideo",

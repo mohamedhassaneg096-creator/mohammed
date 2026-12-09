@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from .matching import normalize_digits
 from .project import file_sha256, get_project_dir, logger
+from .tools_discovery import get_ffmpeg_bin, get_ffprobe_bin
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm"}
@@ -31,7 +32,7 @@ def extract_scene_number(filename: str) -> Optional[int]:
 def probe_scene_media(path: Path, is_video: bool) -> Dict[str, Any]:
     """Inspect image or video dimensions and duration via ffprobe."""
     cmd = [
-        "ffprobe",
+        get_ffprobe_bin(),
         "-v", "error",
         "-select_streams", "v:0",
         "-show_entries", "stream=width,height,r_frame_rate,duration",
@@ -59,7 +60,8 @@ def generate_scene_thumbnail(src_path: Path, is_video: bool, dest_jpg: Path, for
     if dest_jpg.exists() and not force:
         return True
     dest_jpg.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["ffmpeg", "-y"]
+    ffmpeg_bin = get_ffmpeg_bin()
+    cmd = [ffmpeg_bin, "-y"]
     if is_video:
         cmd += ["-ss", "0.2"]
     cmd += [
@@ -73,7 +75,7 @@ def generate_scene_thumbnail(src_path: Path, is_video: bool, dest_jpg: Path, for
     if res.returncode != 0 and is_video:
         # Retry at 0.0s for very short videos
         cmd_retry = [
-            "ffmpeg", "-y", "-i", str(src_path),
+            ffmpeg_bin, "-y", "-i", str(src_path),
             "-vframes", "1", "-vf", "scale=320:-2", "-q:v", "4", str(dest_jpg),
         ]
         res = subprocess.run(cmd_retry, capture_output=True, text=True)

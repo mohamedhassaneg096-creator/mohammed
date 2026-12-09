@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from .motion import build_background_fit_filter, render_image_motion_clip
 from .project import _atomic_write_json, file_sha256, get_project_dir, logger
+from .tools_discovery import get_ffmpeg_bin, get_ffprobe_bin
 from .transcribe import probe_media_duration
 
 RESOURCE_PROFILES: Dict[str, Dict[str, Any]] = {
@@ -68,7 +69,7 @@ def _wait_if_paused(
 def probe_video_stats(video_path: Path) -> Dict[str, Any]:
     """Return duration and frame count of a video clip via ffprobe."""
     cmd = [
-        "ffprobe",
+        get_ffprobe_bin(),
         "-v", "error",
         "-select_streams", "v:0",
         "-count_frames",
@@ -169,7 +170,7 @@ def slice_audio_into_clips(
         if not cached:
             tmp_out = clips_dir / f"tmp_{sid}_{key}.m4a"
             cmd = [
-                "ffmpeg", "-y",
+                get_ffmpeg_bin(), "-y",
                 *thread_args,
                 "-ss", f"{start:.3f}",
                 "-t", f"{dur:.3f}",
@@ -257,7 +258,7 @@ def _render_missing_scene_clip(
     out_clip.parent.mkdir(parents=True, exist_ok=True)
     thread_args = ["-threads", str(ffmpeg_threads)] if ffmpeg_threads and ffmpeg_threads > 0 else []
     cmd = [
-        "ffmpeg", "-y",
+        get_ffmpeg_bin(), "-y",
         *thread_args,
         "-f", "lavfi",
         "-i", f"color=c=#171A21:s={width}x{height}:r={fps}",
@@ -311,7 +312,7 @@ def _render_video_scene_clip(
 
     vf = ",".join(filters)
     cmd = [
-        "ffmpeg", "-y",
+        get_ffmpeg_bin(), "-y",
         *thread_args,
         "-i", str(src_video),
         "-vf", vf,
@@ -420,7 +421,7 @@ def export_single_scene_with_audio(
     dur = max(0.05, float(item.get("duration", 1.0)))
 
     cmd = [
-        "ffmpeg", "-y",
+        get_ffmpeg_bin(), "-y",
         *(["-threads", str(threads)] if threads else []),
         "-i", str(clip_info["clip_path"]),
         "-ss", f"{start:.3f}",
@@ -554,7 +555,7 @@ def export_timeline_video(
 
     concat_mp4 = out_dir / "video_only.mp4"
     concat_cmd = [
-        "ffmpeg", "-y",
+        get_ffmpeg_bin(), "-y",
         "-f", "concat",
         "-safe", "0",
         "-i", str(concat_txt),
@@ -589,7 +590,7 @@ def export_timeline_video(
     emit("جاري إضافة الصوت وتأكيد التطابق الزمني...", phase="mux", pct_override=96.0)
     final_mp4 = out_dir / "final.mp4"
     mux_cmd = [
-        "ffmpeg", "-y",
+        get_ffmpeg_bin(), "-y",
         *(["-threads", str(threads)] if threads else []),
         "-i", str(concat_mp4),
         "-i", str(mux_audio_source),

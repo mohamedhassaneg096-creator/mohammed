@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .migrations_runner import run_all_migrations
 from .project import BASE_DIR, _atomic_write_json, _read_json, logger
 from .settings_store import get_app_version
+from .tools_discovery import bind_discovered_tools, get_ffmpeg_bin, get_ffprobe_bin
 from .updater import is_protected_relpath, load_manifest
 
 MAX_BACKUPS = 5
@@ -93,9 +94,13 @@ def default_self_test(base_dir: Path) -> Tuple[bool, str]:
     except Exception as exc:
         return False, f"فشل استيراد وحدات البرنامج بعد التحديث: {exc}"
 
+    bind_discovered_tools(base_dir=base_dir, save=False, probe_versions=False)
+    ffmpeg_bin = get_ffmpeg_bin(base_dir)
+    ffprobe_bin = get_ffprobe_bin(base_dir)
+
     try:
-        ff = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True)
-        fp = subprocess.run(["ffprobe", "-version"], capture_output=True, text=True)
+        ff = subprocess.run([ffmpeg_bin, "-version"], capture_output=True, text=True)
+        fp = subprocess.run([ffprobe_bin, "-version"], capture_output=True, text=True)
         if ff.returncode != 0 or fp.returncode != 0:
             return False, "فشل التحقق من FFmpeg/FFprobe أثناء الاختبار الذاتي."
     except FileNotFoundError:
@@ -107,7 +112,7 @@ def default_self_test(base_dir: Path) -> Tuple[bool, str]:
             out_mp4 = Path(tmp) / "selftest.mp4"
             res = subprocess.run(
                 [
-                    "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=128x72:r=24",
+                    ffmpeg_bin, "-y", "-f", "lavfi", "-i", "color=c=black:s=128x72:r=24",
                     "-frames:v", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_mp4),
                 ],
                 capture_output=True, text=True,

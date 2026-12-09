@@ -77,6 +77,7 @@ from .sfx_ai import (
     translate_scenes_ai,
 )
 from .timeline import TimelineInvariantError, build_timeline
+from .tools_discovery import bind_discovered_tools, get_ffmpeg_bin, get_ffprobe_bin, scan_all_tools
 from .transcribe import probe_media_duration
 from .transcript_import import (
     TranscriptImportError,
@@ -95,6 +96,9 @@ from .updater_helper import list_backups
 from .workspace_helpers import apply_quick_folder, create_demo_project, find_companion_files
 
 WEB_DIR = BASE_DIR / "web"
+
+# Auto-bind local FFmpeg/FFprobe/Python paths immediately when server starts
+bind_discovered_tools(save=False, probe_versions=False)
 
 app = FastAPI(title="AutoCut Local Server", docs_url=None, redoc_url=None)
 
@@ -161,18 +165,20 @@ def _start_audio_slice_job(project_id: str, meta: Dict[str, Any], cuts: Dict[str
 
 
 def check_binaries() -> Dict[str, Any]:
+    ffmpeg_bin = get_ffmpeg_bin()
+    ffprobe_bin = get_ffprobe_bin()
     ffmpeg_ok = False
     ffprobe_ok = False
     ffmpeg_ver = ""
     try:
-        res = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True)
+        res = subprocess.run([ffmpeg_bin, "-version"], capture_output=True, text=True)
         if res.returncode == 0:
             ffmpeg_ok = True
             ffmpeg_ver = (res.stdout.splitlines()[0] if res.stdout else "").strip()
     except FileNotFoundError:
         pass
     try:
-        res = subprocess.run(["ffprobe", "-version"], capture_output=True, text=True)
+        res = subprocess.run([ffprobe_bin, "-version"], capture_output=True, text=True)
         ffprobe_ok = res.returncode == 0
     except FileNotFoundError:
         pass
@@ -183,12 +189,16 @@ def check_binaries() -> Dict[str, Any]:
     except ImportError:
         rapidfuzz_ok = False
 
+    tools_saved = (load_global_settings().get("tools") or {})
     return {
         "ok": ffmpeg_ok and ffprobe_ok,
         "version": get_app_version(),
         "ffmpeg_ok": ffmpeg_ok,
         "ffprobe_ok": ffprobe_ok,
         "ffmpeg_version": ffmpeg_ver,
+        "ffmpeg_path": ffmpeg_bin if ffmpeg_ok else "",
+        "ffprobe_path": ffprobe_bin if ffprobe_ok else "",
+        "vibe_path": tools_saved.get("vibe_path", ""),
         "rapidfuzz_ok": rapidfuzz_ok,
         "transcription_mode": "external_import",
         "log_path": str(LOG_FILE),
@@ -221,6 +231,16 @@ def api_health() -> Dict[str, Any]:
     last_res = _read_json(BASE_DIR / "staging" / "last_update_result.json")
     data["last_update_result"] = last_res
     return data
+
+
+@app.get("/api/tools/status")
+def api_tools_status() -> Dict[str, Any]:
+    return {"ok": True, **scan_all_tools()}
+
+
+@app.post("/api/tools/rescan")
+def api_tools_rescan() -> Dict[str, Any]:
+    return {"ok": True, **bind_discovered_tools(save=True)}
 
 
 @app.get("/api/projects")
@@ -892,7 +912,7 @@ async def api_preview_motion(project_id: str, payload: Dict[str, Any]) -> Dict[s
     if has_audio and vid_only.exists():
         start_s = max(0.0, float(seg.get("start", 0.0)))
         mux_cmd = [
-            "ffmpeg", "-y",
+            get_ffmpeg_bin(), "-y",
             *(["-threads", str(prof["ffmpeg_threads"])] if prof["ffmpeg_threads"] else []),
             "-i", str(vid_only),
             "-ss", f"{start_s:.3f}",

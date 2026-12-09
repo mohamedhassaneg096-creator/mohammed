@@ -7,10 +7,13 @@ import subprocess
 from pathlib import Path
 
 
+from .tools_discovery import get_ffprobe_bin
+
+
 def probe_media_duration(media_path: Path) -> float:
     """Return media duration in seconds using ffprobe."""
     cmd = [
-        "ffprobe",
+        get_ffprobe_bin(),
         "-v", "error",
         "-show_entries", "format=duration",
         "-of", "json",

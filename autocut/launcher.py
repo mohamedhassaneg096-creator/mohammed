@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from app.tools_discovery import bind_discovered_tools
 
 BASE_DIR = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 42
@@ -29,18 +32,22 @@ def _run_pending_swap() -> None:
     elif action == "rollback":
         cmd += ["--backup-id", str(info.get("backup_id", ""))]
 
-    subprocess.run(cmd, cwd=str(BASE_DIR))
+    subprocess.run(cmd, cwd=str(BASE_DIR), env=dict(os.environ))
 
 
 def main() -> int:
+    # Bind discovered FFmpeg / FFprobe / Python / Vibe paths into PATH & settings.json
+    bind_discovered_tools(base_dir=BASE_DIR, save=True)
+
     # Execute any leftover pending swap before booting server
     _run_pending_swap()
 
     while True:
+        bind_discovered_tools(base_dir=BASE_DIR, save=False)
         proc = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "app.server:app", "--host", "127.0.0.1", "--port", "8000"],
             cwd=str(BASE_DIR),
-            env={**dict(__import__("os").environ), "AUTOCUT_SUPERVISED": "1"},
+            env={**dict(os.environ), "AUTOCUT_SUPERVISED": "1"},
         )
         rc = proc.wait()
         pending_file = BASE_DIR / "staging" / ".pending_swap.json"
