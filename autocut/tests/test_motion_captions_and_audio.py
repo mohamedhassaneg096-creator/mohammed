@@ -103,6 +103,48 @@ class TestStage4CaptionsAndAudioPreview(unittest.TestCase):
             self.assertEqual(out["2"]["ar"], "أشرقت الشمس فوق المدينة")
             self.assertEqual(out["2"]["en"], "")
 
+        # Multi-scene one-shot batch test: 4 non-Arabic scenes + 1 Arabic scene -> ONE single API call!
+        batch_fake_resp = {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    [
+                                        {"id": "1", "ar": "في فجر هادئ"},
+                                        {"id": "3", "ar": "تتألق أضواء المدينة"},
+                                        {"id": "4", "ar": "يمشي المسافر وحيداً"},
+                                        {"id": "5", "ar": "حتى يطلع النهار"},
+                                    ],
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        with patch("app.sfx_ai._http_json", return_value=batch_fake_resp) as mock_batch_http:
+            out_batch = translate_scenes_ai(
+                api_key="test-key",
+                scenes=[
+                    {"id": 1, "text": "At a quiet dawn"},
+                    {"id": 2, "text": "الشمس ساطعة في السماء"},
+                    {"id": 3, "text": "City lights shimmer"},
+                    {"id": 4, "text": "The traveler walks alone"},
+                    {"id": 5, "text": "Until morning breaks"},
+                ],
+                model="gemini-4-hydrogen",
+            )
+            self.assertEqual(mock_batch_http.call_count, 1)
+            self.assertEqual(out_batch["1"]["ar"], "في فجر هادئ")
+            self.assertEqual(out_batch["2"]["ar"], "الشمس ساطعة في السماء")
+            self.assertEqual(out_batch["2"]["en"], "")
+            self.assertEqual(out_batch["3"]["ar"], "تتألق أضواء المدينة")
+            self.assertEqual(out_batch["4"]["ar"], "يمشي المسافر وحيداً")
+            self.assertEqual(out_batch["5"]["ar"], "حتى يطلع النهار")
+
     def test_motion_preview_mux_with_scene_audio_slice(self) -> None:
         proj = create_project("معاينة بالصوت", projects_root=self.proj_root)
         pid = proj["id"]

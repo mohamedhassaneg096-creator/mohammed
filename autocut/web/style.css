@@ -1335,28 +1335,90 @@ input[type="range"]::-webkit-slider-thumb {
   color: var(--on-accent);
 }
 
+.inputs-translation-preview {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inputs-trans-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.inputs-trans-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inputs-trans-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+}
+
+.inputs-trans-num {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--bg);
+  color: var(--accent);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.inputs-trans-ar {
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.65;
+  color: var(--text);
+}
+
+.inputs-trans-orig {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-2);
+  margin-top: 3px;
+}
+
 .motion-scene-caption {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  padding: 12px 18px;
+  padding: 16px 20px;
   margin-top: 14px;
   margin-bottom: 14px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
 }
 
 .motion-caption-ar {
-  font-size: 16px;
-  font-weight: 600;
-  line-height: 1.55;
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.65;
   color: var(--text);
 }
 
 .motion-caption-orig {
-  font-size: 13.5px;
-  line-height: 1.5;
+  font-size: 14.5px;
+  line-height: 1.55;
   color: var(--text-2);
 }
 

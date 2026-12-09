@@ -938,17 +938,29 @@ async def api_preview_motion(project_id: str, payload: Dict[str, Any]) -> Dict[s
 
 @app.post("/api/projects/{project_id}/translate-scenes")
 async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Translate uncached non-Arabic scene texts sequentially to natural Arabic and persist in scene_translations.json."""
+    """Translate the full numbered script/scenes in ONE batch call and split per scene ID in scene_translations.json."""
     import hashlib
 
     payload = payload or {}
     try:
-        load_project(project_id)
+        meta = load_project(project_id)
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="المشروع غير موجود.")
 
+    raw_text_override = payload.get("raw_text")
+    if isinstance(raw_text_override, str) and raw_text_override.strip():
+        meta = save_project(project_id, {"raw_text": raw_text_override})
+
     cuts = load_cuts(project_id) or {}
     segments = cuts.get("segments") or []
+
+    # Support Stage 1 (Inputs): if cuts haven't been matched yet or raw_text was updated, parse numbered script directly
+    script_text = (raw_text_override if isinstance(raw_text_override, str) else meta.get("raw_text") or "").strip()
+    if script_text and (isinstance(raw_text_override, str) or not segments):
+        parsed_script = parse_numbered_segments(script_text)
+        if parsed_script.get("segments"):
+            segments = parsed_script["segments"]
+
     target_seg_id = payload.get("segment_id")
     if target_seg_id is not None:
         segments = [s for s in segments if str(s.get("id")) == str(target_seg_id)]
@@ -980,10 +992,10 @@ async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]
 
     if saved_arabic and not to_translate:
         save_scene_translations(project_id, {"items": items})
-        return {"ok": True, "skipped_arabic": True, "scene_translations": {"items": items}}
+        return {"ok": True, "skipped_arabic": True, "translated_count": 0, "scene_translations": {"items": items}}
 
     if not to_translate:
-        return {"ok": True, "scene_translations": {"items": items}}
+        return {"ok": True, "translated_count": 0, "scene_translations": {"items": items}}
 
     saved_ai = load_global_settings().get("ai_sfx") or {}
     raw_key = payload.get("api_key")
@@ -1005,17 +1017,24 @@ async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]
         }
 
     try:
+        batch_res = translate_scenes_ai(
+            api_key=api_key,
+            scenes=[{"id": row["id"], "text": row["text"]} for row in to_translate],
+            model=model,
+        )
+        translated_count = 0
         for row in to_translate:
             sid = row["id"]
-            ar = translate_scene_to_arabic_ai(api_key=api_key, text=row["text"], model=model)
+            ar = (batch_res.get(sid) or {}).get("ar") or row["text"]
             items[sid] = {
                 "source_hash": row["hash"],
                 "source": row["text"],
-                "ar": ar or row["text"],
+                "ar": ar,
                 "en": row["text"],
             }
-            save_scene_translations(project_id, {"items": items})
-        return {"ok": True, "scene_translations": {"items": items}}
+            translated_count += 1
+        save_scene_translations(project_id, {"items": items})
+        return {"ok": True, "translated_count": translated_count, "scene_translations": {"items": items}}
     except (ValueError, ConnectionError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc), "scene_translations": {"items": items}}
 

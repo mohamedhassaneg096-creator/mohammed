@@ -13,6 +13,7 @@ import {
   FileText,
   Film,
   FolderOpen,
+  Languages,
   Pause,
   Play,
   RefreshCw,
@@ -29,7 +30,7 @@ import {
 } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { SfxStage } from './components/SfxStage';
-import { translateSingleSceneAi } from './utils/aiClient';
+import { translateWholeScriptAi } from './utils/aiClient';
 import { decodeAudioFileToBuffer, encodeAudioBufferSliceToWav } from './utils/audioSlice';
 import { loadWorkspaceIDB, saveWorkspaceIDB } from './utils/idbStorage';
 import { computeSfxGainLinear } from './utils/sfxAudioEngine';
@@ -44,6 +45,31 @@ function isMostlyArabicText(text: string): boolean {
   const arMatches = s.match(/[\u0600-\u06FF]/g) || [];
   const otherMatches = s.match(/[A-Za-z\u00C0-\u024F\u0370-\u03FF\u0400-\u04FF]/g) || [];
   return arMatches.length > 0 && arMatches.length >= otherMatches.length;
+}
+
+function normalizeArabicDigits(str: string): string {
+  return str.replace(/[٠-٩۰-۹]/g, (ch) => {
+    const code = ch.charCodeAt(0);
+    if (code >= 0x0660 && code <= 0x0669) return String(code - 0x0660);
+    if (code >= 0x06f0 && code <= 0x06f9) return String(code - 0x06f0);
+    return ch;
+  });
+}
+
+function parseNumberedScriptLines(raw: string): Array<{ id: number; text: string }> {
+  const out: Array<{ id: number; text: string }> = [];
+  for (const rawLine of (raw || '').split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = line.match(/^\[?([0-9٠-٩۰-۹]+)\]?\s*(?:[.\-:)\]]+)?\s+(.+)$/);
+    if (!m) continue;
+    const id = Number(normalizeArabicDigits(m[1]));
+    const text = m[2].trim();
+    if (Number.isFinite(id) && id > 0 && text) {
+      out.push({ id, text });
+    }
+  }
+  return out;
 }
 
 type Stage = 'inputs' | 'cuts' | 'scenes' | 'motion' | 'sfx' | 'export';
@@ -370,84 +396,104 @@ export default function App() {
     }
   }, [currentImageId, stage]);
 
-  const translateAllScenesSequentially = async () => {
+  const parsedScriptLines = useMemo(() => parseNumberedScriptLines(rawText), [rawText]);
+
+  const translateWholeScriptOnce = async () => {
     if (translatingScenes) return;
     if (!isOnline) {
       setTranslationMsg({ ok: false, text: 'يلزم توفر اتصال بالإنترنت لاستخدام ترجمة الذكاء الاصطناعي.' });
       return;
     }
 
-    const candidates = segments.filter((seg) => Boolean((seg.text || seg.matchedText || '').trim()));
-    if (!candidates.length) return;
+    const candidates = parsedScriptLines.length
+      ? parsedScriptLines
+      : segments
+          .map((seg) => ({ id: seg.id, text: (seg.text || seg.matchedText || '').trim() }))
+          .filter((x) => Boolean(x.text));
+
+    if (!candidates.length) {
+      setTranslationMsg({ ok: false, text: 'أدخل النص المرقّم (1. ... 2. ...) أولاً ثم اضغط ترجمة النص.' });
+      return;
+    }
+
+    // Keep Stage 4 / cuts text synchronized with the latest numbered script in Inputs
+    setSegments((prev) => {
+      const byId = new Map(candidates.map((c) => [c.id, c.text]));
+      return prev.map((seg) => (byId.has(seg.id) ? { ...seg, text: byId.get(seg.id)! } : seg));
+    });
 
     setTranslatingScenes(true);
     setTranslationMsg(null);
     setTranslationProgress({ done: 0, total: candidates.length });
 
-    const aiCfg = loadSfxAiSettings();
-    let translatedCount = 0;
+    const nextEntries: Record<number, SceneTranslationEntry> = { ...sceneTranslations };
+    const needAi: Array<{ id: number; text: string }> = [];
     let skippedArabicCount = 0;
 
-    try {
-      for (let i = 0; i < candidates.length; i++) {
-        const seg = candidates[i];
-        const src = (seg.text || seg.matchedText || '').trim();
-        const existing = sceneTranslations[seg.id];
-
-        if (existing && existing.source === src && existing.ar) {
-          setTranslationProgress({ done: i + 1, total: candidates.length });
-          continue;
-        }
-
-        if (isMostlyArabicText(src)) {
-          skippedArabicCount += 1;
-          setSceneTranslations((prev) => ({
-            ...prev,
-            [seg.id]: {
-              source: src,
-              ar: src,
-              en: prev[seg.id]?.source === src ? prev[seg.id].en : '',
-            },
-          }));
-          setTranslationProgress({ done: i + 1, total: candidates.length });
-          continue;
-        }
-
-        const res = await translateSingleSceneAi({
-          apiKey: aiCfg.apiKey || undefined,
-          model: aiCfg.model || undefined,
-          id: seg.id,
-          text: src,
-        });
-        if (!res.ok) {
-          setTranslationMsg({
-            ok: false,
-            text: res.error || 'تعذر ترجمة المشهد عبر الذكاء الاصطناعي.',
-          });
-          return;
-        }
-
-        if (res.ar) {
-          translatedCount += 1;
-          setSceneTranslations((prev) => ({
-            ...prev,
-            [seg.id]: {
-              source: src,
-              ar: String(res.ar || src).trim(),
-              en: src,
-            },
-          }));
-        }
-        setTranslationProgress({ done: i + 1, total: candidates.length });
+    for (const item of candidates) {
+      const existing = nextEntries[item.id];
+      if (existing && existing.source === item.text && existing.ar) {
+        continue;
       }
-
-      if (translatedCount > 0) {
-        setTranslationMsg({ ok: true, text: `تمت ترجمة ${translatedCount} مشهد وحفظها ✓` });
-      } else if (skippedArabicCount === candidates.length) {
-        setTranslationMsg({ ok: true, text: 'جميع المشاهد باللغة العربية بالفعل ✓' });
+      if (isMostlyArabicText(item.text)) {
+        skippedArabicCount += 1;
+        nextEntries[item.id] = {
+          source: item.text,
+          ar: item.text,
+          en: existing?.source === item.text ? existing.en : '',
+        };
       } else {
-        setTranslationMsg({ ok: true, text: 'جميع المشاهد مترجمة ومحفوظة بالفعل ✓' });
+        needAi.push(item);
       }
+    }
+
+    if (!needAi.length) {
+      setSceneTranslations(nextEntries);
+      setTranslatingScenes(false);
+      setTranslationProgress(null);
+      setTranslationMsg({
+        ok: true,
+        text:
+          skippedArabicCount === candidates.length
+            ? 'النص بالكامل باللغة العربية بالفعل ✓'
+            : 'النص مترجم وموزّع على جميع المشاهد بالفعل ✓',
+      });
+      return;
+    }
+
+    try {
+      const aiCfg = loadSfxAiSettings();
+      const res = await translateWholeScriptAi({
+        apiKey: aiCfg.apiKey || undefined,
+        model: aiCfg.model || undefined,
+        scenes: needAi,
+      });
+      if (!res.ok || !res.translations) {
+        setTranslationMsg({
+          ok: false,
+          text: res.error || 'تعذر ترجمة النص عبر الذكاء الاصطناعي.',
+        });
+        return;
+      }
+
+      let translatedCount = 0;
+      for (const item of needAi) {
+        const tr = res.translations[String(item.id)];
+        const ar = (tr?.ar || item.text).trim();
+        nextEntries[item.id] = {
+          source: item.text,
+          ar,
+          en: item.text,
+        };
+        translatedCount += 1;
+      }
+
+      setSceneTranslations(nextEntries);
+      setTranslationProgress({ done: candidates.length, total: candidates.length });
+      setTranslationMsg({
+        ok: true,
+        text: `تمت ترجمة النص بالكامل وتوزيعه على ${translatedCount} مشهد بنقرة واحدة ✓`,
+      });
     } catch {
       setTranslationMsg({ ok: false, text: 'تعذر الاتصال بخدمة الترجمة. تحقق من الإنترنت والمفتاح.' });
     } finally {
@@ -1335,13 +1381,91 @@ export default function App() {
                   value={rawText}
                   onChange={(e) => setRawText(e.target.value)}
                   rows={5}
-                  className="w-full p-3 rounded-xl border text-sm leading-7"
+                  className="w-full p-3 rounded-xl border text-base leading-7"
                   style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
                 />
-                <div className="flex items-center justify-between text-xs" style={{ color: 'var(--text-muted)' }}>
-                  <span className="inline-flex items-center gap-1"><FileText className="w-3.5 h-3.5" /> يدعم اللصق أو استيراد ملف <span dir="ltr" className="font-mono">.txt</span></span>
+                <div className="flex items-center justify-between gap-2 flex-wrap text-xs" style={{ color: 'var(--text-muted)' }}>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={translateWholeScriptOnce}
+                      disabled={translatingScenes}
+                      data-testid="btn-translate-script"
+                      className="min-h-[42px] sm:min-h-0 px-3.5 py-2 sm:py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+                    >
+                      <Languages className="w-4 h-4" />
+                      {translatingScenes ? 'جاري ترجمة النص بالكامل...' : 'ترجمة النص'}
+                    </button>
+                    <span className="inline-flex items-center gap-1"><FileText className="w-3.5 h-3.5" /> يدعم اللصق أو ملف <span dir="ltr" className="font-mono">.txt</span></span>
+                  </div>
                   <span>1..N</span>
                 </div>
+                {translationMsg && (
+                  <div
+                    className="px-3 py-2 rounded-lg border text-xs font-semibold"
+                    style={{
+                      background: 'var(--bg-raised)',
+                      borderColor: translationMsg.ok ? 'var(--success-text)' : 'var(--warning-text)',
+                      color: translationMsg.ok ? 'var(--success-text)' : 'var(--warning-text)',
+                    }}
+                  >
+                    {translationMsg.text}
+                  </div>
+                )}
+                {(() => {
+                  const previewItems = (parsedScriptLines.length
+                    ? parsedScriptLines
+                    : segments.map((s) => ({ id: s.id, text: (s.text || '').trim() }))
+                  ).filter((item) => {
+                    const tr = sceneTranslations[item.id];
+                    return tr && tr.ar && tr.source === item.text;
+                  });
+                  if (!previewItems.length) return null;
+                  return (
+                    <div
+                      data-testid="inputs-translation-preview"
+                      className="rounded-xl border p-3.5 space-y-2.5 max-h-60 overflow-y-auto"
+                      style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="text-xs font-bold flex items-center justify-between" style={{ color: 'var(--accent)' }}>
+                        <span>الترجمة العربية الموزّعة على المشاهد (تظهر تلقائياً في استوديو الحركات)</span>
+                        <span className="tabular-nums">{previewItems.length} مشهد</span>
+                      </div>
+                      <div className="space-y-2">
+                        {previewItems.map((item) => {
+                          const tr = sceneTranslations[item.id];
+                          return (
+                            <div
+                              key={item.id}
+                              className="p-2.5 rounded-lg border"
+                              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                            >
+                              <div className="flex items-start gap-2">
+                                <span
+                                  className="px-2 py-0.5 rounded text-xs font-mono font-bold shrink-0 mt-0.5"
+                                  style={{ background: 'var(--bg-raised)', color: 'var(--accent)' }}
+                                >
+                                  #{item.id}
+                                </span>
+                                <div className="space-y-1 flex-1 min-w-0">
+                                  <div className="text-lg sm:text-xl font-bold leading-relaxed" dir="rtl">
+                                    {tr.ar}
+                                  </div>
+                                  {tr.en && (
+                                    <div className="text-xs sm:text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }} dir="auto">
+                                      {tr.en}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
               </section>
 
               {/* 4. Scenes */}
@@ -1671,26 +1795,8 @@ export default function App() {
                 <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
                   انتقل لأي مشهد بأي ترتيب دون قيود، ضع النقطة الزرقاء (<span dir="ltr" className="font-mono">#4C8DFF</span>)، وشغّل الحركة فوراً.
                 </p>
-                {translationMsg && (
-                  <p
-                    className="text-xs mt-1 font-semibold"
-                    style={{ color: translationMsg.ok ? 'var(--success-text)' : 'var(--warning-text)' }}
-                  >
-                    {translationMsg.text}
-                  </p>
-                )}
               </div>
               <div className="flex items-center gap-2.5 flex-wrap w-full sm:w-auto">
-                <button
-                  onClick={translateAllScenesSequentially}
-                  disabled={translatingScenes}
-                  className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-4 py-2.5 rounded-xl border text-sm font-semibold cursor-pointer disabled:opacity-60"
-                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-                >
-                  {translatingScenes && translationProgress
-                    ? `جاري الترجمة (${translationProgress.done}/${translationProgress.total})...`
-                    : 'ترجمة المشاهد'}
-                </button>
                 <button
                   onClick={() => {
                     stopLivePreview();
@@ -1961,16 +2067,16 @@ export default function App() {
               return (
                 <div
                   data-testid="motion-scene-caption"
-                  className="rounded-xl border px-4 py-3 mb-4 space-y-1"
+                  className="rounded-xl border px-5 py-4 mb-4 space-y-1.5"
                   style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                 >
                   {arText && (
-                    <div className="text-base font-semibold leading-relaxed" dir="rtl">
+                    <div className="text-xl sm:text-2xl font-bold leading-relaxed" dir="rtl">
                       {arText}
                     </div>
                   )}
                   {origText && (
-                    <div className="text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }} dir="auto">
+                    <div className="text-sm sm:text-base leading-relaxed" style={{ color: 'var(--text-muted)' }} dir="auto">
                       {origText}
                     </div>
                   )}

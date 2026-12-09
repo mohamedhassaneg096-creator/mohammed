@@ -74,6 +74,112 @@ async function callGeminiDirect(
   return String(text);
 }
 
+export async function translateWholeScriptAi(params: {
+  apiKey?: string;
+  model?: string;
+  scenes: Array<{ id: number; text: string }>;
+}): Promise<{ ok: boolean; translations?: Record<string, { ar: string; en: string }>; error?: string }> {
+  const inputScenes = (params.scenes || [])
+    .map((s) => ({ id: s.id, text: (s.text || '').trim() }))
+    .filter((s) => Boolean(s.text));
+
+  if (!inputScenes.length) {
+    return { ok: true, translations: {} };
+  }
+
+  const translations: Record<string, { ar: string; en: string }> = {};
+  const nonArabic: Array<{ id: string; text: string }> = [];
+
+  for (const s of inputScenes) {
+    const sid = String(s.id);
+    if (isArabicText(s.text)) {
+      translations[sid] = { ar: s.text, en: '' };
+    } else {
+      nonArabic.push({ id: sid, text: s.text });
+    }
+  }
+
+  if (!nonArabic.length) {
+    return { ok: true, translations };
+  }
+
+  const local = await tryLocalApi<{
+    ok?: boolean;
+    translations?: Record<string, { ar?: string; en?: string }>;
+    error?: string;
+  }>('./api/motion/translate-scenes', {
+    apiKey: params.apiKey || undefined,
+    model: params.model || undefined,
+    scenes: nonArabic.map((x) => ({ id: Number(x.id) || x.id, text: x.text })),
+  });
+
+  if (local.available && local.data) {
+    if (!local.data.ok) {
+      return { ok: false, error: local.data.error || 'تعذر ترجمة النص عبر الذكاء الاصطناعي.' };
+    }
+    for (const item of nonArabic) {
+      const row = local.data.translations?.[item.id];
+      translations[item.id] = {
+        ar: String(row?.ar || item.text).trim(),
+        en: item.text,
+      };
+    }
+    return { ok: true, translations };
+  }
+
+  const key = (params.apiKey || '').trim();
+  if (!key) {
+    return { ok: false, error: 'أدخل مفتاح Gemini API في إعدادات الذكاء الاصطناعي (المرحلة 5) للترجمة.' };
+  }
+
+  try {
+    const chunkSize = 120;
+    for (let offset = 0; offset < nonArabic.length; offset += chunkSize) {
+      const chunk = nonArabic.slice(offset, offset + chunkSize);
+      const raw = await callGeminiDirect(
+        key,
+        cleanModel(params.model),
+        [
+          'ترجم كامل النص المرقّم التالي إلى العربية الفصحى الطبيعية السليمة دفعة واحدة كقصة مترابطة، وأعد مصفوفة JSON فقط كل عنصر فيها يحتوي id (نفس الرقم تماماً) و ar (الترجمة العربية فقط من غير شرح أو إضافات):',
+          JSON.stringify(chunk),
+        ].join('\n\n'),
+        'أنت مترجم محترف. ترجم النص الكامل دفعة واحدة مع تقسيمه في JSON حسب كل id بدقة تامة وبدون أي مقدمات أو تعليقات.',
+        'application/json'
+      );
+
+      let parsed: Array<{ id?: string | number; ar?: string }> = [];
+      try {
+        const cleanedJson = raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, '');
+        parsed = JSON.parse(cleanedJson || '[]');
+      } catch {
+        parsed = [];
+      }
+
+      const byId = new Map<string, string>();
+      if (Array.isArray(parsed)) {
+        for (const row of parsed) {
+          if (row?.id !== undefined && row?.ar) {
+            byId.set(
+              String(row.id),
+              String(row.ar).trim().replace(/^["«»""']+|["«»""']+$/g, '').trim()
+            );
+          }
+        }
+      }
+
+      for (const item of chunk) {
+        translations[item.id] = {
+          ar: byId.get(item.id) || item.text,
+          en: item.text,
+        };
+      }
+    }
+    return { ok: true, translations };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'تعذر ترجمة النص.' };
+  }
+}
+
 export async function translateSingleSceneAi(params: {
   apiKey?: string;
   model?: string;
@@ -84,39 +190,15 @@ export async function translateSingleSceneAi(params: {
   if (!src) return { ok: true, ar: '' };
   if (isArabicText(src)) return { ok: true, ar: src };
 
-  const local = await tryLocalApi<{ ok?: boolean; translations?: Record<string, { ar?: string }>; error?: string }>(
-    './api/motion/translate-scenes',
-    {
-      apiKey: params.apiKey || undefined,
-      model: params.model || undefined,
-      scenes: [{ id: params.id, text: src }],
-    }
-  );
-
-  if (local.available && local.data) {
-    if (!local.data.ok) {
-      return { ok: false, error: local.data.error || 'تعذر ترجمة المشهد عبر الذكاء الاصطناعي.' };
-    }
-    const item = local.data.translations?.[String(params.id)];
-    return { ok: true, ar: String(item?.ar || src).trim() };
+  const batch = await translateWholeScriptAi({
+    apiKey: params.apiKey,
+    model: params.model,
+    scenes: [{ id: params.id, text: src }],
+  });
+  if (!batch.ok) {
+    return { ok: false, error: batch.error };
   }
-
-  const key = (params.apiKey || '').trim();
-  if (!key) {
-    return { ok: false, error: 'أدخل مفتاح Gemini API في إعدادات الذكاء الاصطناعي (المرحلة 5) للترجمة.' };
-  }
-  try {
-    const raw = await callGeminiDirect(
-      key,
-      cleanModel(params.model),
-      `ترجم النص التالي إلى اللغة العربية ترجمة طبيعية وسليمة، وأعد الترجمة العربية فقط من غير أي شرح أو إضافات أو علامات تنصيص:\n\n${src}`,
-      'أنت مترجم محترف. ترجم النص إلى العربية الفصحى الطبيعية السليمة. أعد النص العربي المترجم فقط بدون أي مقدمات أو شرح أو إضافات.'
-    );
-    const cleaned = raw.trim().replace(/^["«»""']+|["«»""']+$/g, '').trim();
-    return { ok: true, ar: cleaned || src };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'تعذر ترجمة المشهد.' };
-  }
+  return { ok: true, ar: batch.translations?.[String(params.id)]?.ar || src };
 }
 
 export async function testAiConnectionWithFallback(params: {

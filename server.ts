@@ -278,7 +278,7 @@ async function startServer() {
   app.post('/api/motion/translate-scenes', async (req, res) => {
     const apiKey = resolveApiKey(req.body?.apiKey);
     const model = cleanModel(req.body?.model);
-    const scenes = Array.isArray(req.body?.scenes) ? req.body.scenes.slice(0, 60) : [];
+    const scenes = Array.isArray(req.body?.scenes) ? req.body.scenes.slice(0, 250) : [];
 
     if (!scenes.length) {
       res.json({ ok: true, translations: {} });
@@ -317,20 +317,59 @@ async function startServer() {
 
     try {
       const ai = makeAiClient(apiKey);
-      for (const item of nonArabicScenes) {
+      // Translate the entire script in ONE single batch request (chunked only if >120 scenes)
+      const chunkSize = 120;
+      for (let offset = 0; offset < nonArabicScenes.length; offset += chunkSize) {
+        const chunk = nonArabicScenes.slice(offset, offset + chunkSize);
         const resp = await ai.models.generateContent({
           model,
-          contents: `ترجم النص التالي إلى اللغة العربية ترجمة طبيعية وسليمة، وأعد الترجمة العربية فقط من غير أي شرح أو إضافات أو علامات تنصيص:\n\n${item.text}`,
+          contents: [
+            'ترجم كل النصوص التالية إلى العربية الفصحى الطبيعية السليمة في سياق قصة واحدة مترابطة، مع إرجاع مصفوفة JSON تحتوي لكل عنصر على id نفسه و ar (الترجمة العربية فقط بدون شرح أو إضافات):',
+            JSON.stringify(chunk),
+          ].join('\n\n'),
           config: {
             systemInstruction:
-              'أنت مترجم محترف. ترجم النص إلى العربية الفصحى الطبيعية السليمة. أعد النص العربي المترجم فقط بدون أي مقدمات أو شرح أو إضافات.',
+              'أنت مترجم محترف. ترجم كامل النص المرقّم دفعة واحدة بدقة وسلاسة واحتفظ بكل id كما هو في JSON، دون أي شرح أو إضافات.',
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  id: { type: Type.STRING },
+                  ar: { type: Type.STRING },
+                },
+                required: ['id', 'ar'],
+              },
+            },
           },
         });
-        const ar = String(resp.text || '').trim().replace(/^["«»""']+|["«»""']+$/g, '').trim();
-        translations[item.id] = {
-          ar: ar || item.text,
-          en: item.text,
-        };
+
+        const rawJson = String(resp.text || '[]').trim();
+        let parsed: Array<{ id?: string | number; ar?: string }> = [];
+        try {
+          parsed = JSON.parse(rawJson);
+        } catch {
+          parsed = [];
+        }
+        const byId = new Map<string, string>();
+        if (Array.isArray(parsed)) {
+          for (const row of parsed) {
+            if (row?.id !== undefined && row?.ar) {
+              byId.set(
+                String(row.id),
+                String(row.ar).trim().replace(/^["«»""']+|["«»""']+$/g, '').trim()
+              );
+            }
+          }
+        }
+        for (const item of chunk) {
+          const ar = byId.get(item.id) || '';
+          translations[item.id] = {
+            ar: ar || item.text,
+            en: item.text,
+          };
+        }
       }
       res.json({ ok: true, translations });
     } catch (err) {

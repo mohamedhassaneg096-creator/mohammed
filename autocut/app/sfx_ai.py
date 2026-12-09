@@ -281,32 +281,120 @@ def translate_scene_to_arabic_ai(
     return cleaned or src
 
 
+def _parse_batch_translation_json(raw_txt: str) -> Dict[str, str]:
+    cleaned = (raw_txt or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    if not cleaned:
+        return {}
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        return {}
+    out: Dict[str, str] = {}
+    if isinstance(parsed, list):
+        for row in parsed:
+            if isinstance(row, dict) and row.get("id") is not None and row.get("ar"):
+                val = str(row["ar"]).strip(" \t\r\n\"'«»“”")
+                if val:
+                    out[str(row["id"])] = val
+    elif isinstance(parsed, dict):
+        for k, v in parsed.items():
+            if v:
+                val = str(v).strip(" \t\r\n\"'«»“”")
+                if val:
+                    out[str(k)] = val
+    return out
+
+
 def translate_scenes_ai(
     api_key: str,
     scenes: List[Dict[str, Any]],
     model: str = "gemini-4-hydrogen",
 ) -> Dict[str, Dict[str, str]]:
     """
-    Translate non-Arabic scene lines one by one into natural plain Arabic, skipping Arabic lines.
+    Translate the full script in ONE fast batch API call and split cleanly per scene ID
+    (skips predominantly Arabic lines locally with zero API calls).
     Returns { seg_id: {"ar": "...", "en": original_text} }.
     """
     out: Dict[str, Dict[str, str]] = {}
     batch = [
         {"id": str(s.get("id")), "text": str(s.get("text") or "").strip()}
-        for s in (scenes or [])[:60]
+        for s in (scenes or [])[:250]
         if str(s.get("text") or "").strip()
     ]
     if not batch:
         return out
 
+    non_arabic: List[Dict[str, str]] = []
     for item in batch:
         sid = item["id"]
         src = item["text"]
         if is_mostly_arabic(src):
             out[sid] = {"ar": src, "en": ""}
-            continue
-        ar = translate_scene_to_arabic_ai(api_key=api_key, text=src, model=model)
-        out[sid] = {"ar": ar, "en": src}
+        else:
+            non_arabic.append(item)
+
+    if not non_arabic:
+        return out
+
+    if len(non_arabic) == 1:
+        item = non_arabic[0]
+        ar = translate_scene_to_arabic_ai(api_key=api_key, text=item["text"], model=model)
+        out[item["id"]] = {"ar": ar, "en": item["text"]}
+        return out
+
+    key = (api_key or "").strip()
+    if not key:
+        raise ValueError("يرجى إدخال وحفظ مفتاح الـ API لترجمة النصوص.")
+
+    chosen = _clean_model_id(model)
+    url = f"{GEMINI_API_BASE}/models/{chosen}:generateContent"
+
+    chunk_size = 120
+    for start in range(0, len(non_arabic), chunk_size):
+        chunk = non_arabic[start : start + chunk_size]
+        prompt = (
+            "ترجم كامل النص المرقّم التالي إلى العربية الفصحى الطبيعية السليمة دفعة واحدة كقصة مترابطة، "
+            "وأعد مصفوفة JSON فقط تحتوي لكل عنصر على نفس المعرف id والترجمة العربية ar فقط بدون أي شرح أو إضافات:\n\n"
+            f"{json.dumps(chunk, ensure_ascii=False)}"
+        )
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "id": {"type": "STRING"},
+                            "ar": {"type": "STRING"},
+                        },
+                        "required": ["id", "ar"],
+                    },
+                },
+            },
+        }
+        resp = _http_json(
+            url,
+            method="POST",
+            headers={"x-goog-api-key": key},
+            payload=payload,
+            timeout=60.0,
+        )
+        candidates = resp.get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        raw_txt = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
+        by_id = _parse_batch_translation_json(raw_txt)
+
+        for item in chunk:
+            sid = item["id"]
+            src = item["text"]
+            ar = by_id.get(sid)
+            if not ar:
+                ar = translate_scene_to_arabic_ai(api_key=key, text=src, model=chosen)
+            out[sid] = {"ar": ar or src, "en": src}
+
     return out
 
 

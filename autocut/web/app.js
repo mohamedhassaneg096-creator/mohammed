@@ -1071,12 +1071,17 @@
           <textarea class="textarea" id="raw-text-input" style="min-height:175px" placeholder="1. الجملة الأولى للمشهد الأول&#10;2. الجملة الثانية للمشهد الثاني&#10;3. ...">${esc(p.raw_text || "")}</textarea>
 
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-            <label class="btn btn-sm" style="cursor:pointer">
-              استيراد ملف .txt
-              <input type="file" id="script-txt-input" accept=".txt,text/plain" style="display:none" />
-            </label>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-sm btn-primary" id="btn-translate-script" ${state.sceneTranslationsLoading ? "disabled" : ""}>${state.sceneTranslationsLoading ? "جاري ترجمة النص بالكامل..." : "ترجمة النص"}</button>
+              <label class="btn btn-sm" style="cursor:pointer">
+                استيراد ملف .txt
+                <input type="file" id="script-txt-input" accept=".txt,text/plain" style="display:none" />
+              </label>
+            </div>
             <span class="field-hint" style="margin-top:0">يقبل <span class="mono">1 نص</span> · <span class="mono">1.</span> · <span class="mono">[1]</span> · <span class="mono">١:</span></span>
           </div>
+
+          <div id="inputs-translation-preview">${renderInputsTranslationPreviewHtml(parsed.segments || [])}</div>
 
           <div id="text-warnings-box">
             ${(parsed.warnings || []).map((w) => `<div class="alert alert-warning" style="margin-bottom:6px">${esc(w)}</div>`).join("")}
@@ -1350,11 +1355,20 @@
           document.getElementById("text-warnings-box").innerHTML = (res.warnings || [])
             .map((w) => `<div class="alert alert-warning" style="margin-bottom:6px">${esc(w)}</div>`)
             .join("");
+          const trPreviewBox = document.getElementById("inputs-translation-preview");
+          if (trPreviewBox) {
+            trPreviewBox.innerHTML = renderInputsTranslationPreviewHtml(res.segments || []);
+          }
         } catch {
           // ignore typing transient
         }
       }, 320);
     };
+
+    const trScriptBtn = document.getElementById("btn-translate-script");
+    if (trScriptBtn) {
+      trScriptBtn.onclick = translateWholeScriptOnce;
+    }
 
     // Scenes folder scan & drop
     const scenesDirInput = document.getElementById("scenes-dir-input");
@@ -2058,90 +2072,91 @@
     return arMatches.length > 0 && arMatches.length >= otherMatches.length;
   }
 
-  async function translateAllScenesSequentially() {
+  function renderInputsTranslationPreviewHtml(segs) {
+    const list = (segs || []).filter((seg) => {
+      const sid = String(seg.id);
+      const src = String(seg.text || "").trim();
+      const tr = (state.sceneTranslations || {})[sid];
+      return tr && tr.ar && (!src || tr.source === src);
+    });
+    if (!list.length) return "";
+    return `
+      <div class="inputs-translation-preview">
+        <div class="inputs-trans-header">
+          <span>الترجمة العربية الموزّعة على المشاهد (تظهر تلقائياً في استوديو الحركات)</span>
+          <span class="tabular">${list.length} مشهد</span>
+        </div>
+        <div class="inputs-trans-list">
+          ${list.map((seg) => {
+            const tr = state.sceneTranslations[String(seg.id)];
+            return `
+              <div class="inputs-trans-item">
+                <span class="inputs-trans-num mono">#${seg.id}</span>
+                <div style="flex:1;min-width:0">
+                  <div class="inputs-trans-ar" dir="rtl">${esc(tr.ar)}</div>
+                  ${tr.en ? `<div class="inputs-trans-orig" dir="auto">${esc(tr.en)}</div>` : ""}
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  async function translateWholeScriptOnce() {
     const p = state.project;
     if (!p || state.sceneTranslationsLoading) return;
-    const segs = (state.cuts?.segments || []).filter((s) => Boolean(String(s.text || s.matched_text || "").trim()));
-    if (!segs.length) return;
+    const rawEl = document.getElementById("raw-text-input");
+    const rawVal = String(rawEl ? rawEl.value : (p.raw_text || "")).trim();
+    const parsed = parseNumberedPreviewClient(rawVal);
+    if (!parsed.segments.length && !(state.cuts?.segments || []).length) {
+      toast("أدخل النص المرقّم (1. ... 2. ...) أولاً ثم اضغط ترجمة النص.", "error");
+      return;
+    }
 
-    const btn = document.getElementById("btn-translate-scenes");
+    const btn = document.getElementById("btn-translate-script");
     state.sceneTranslationsLoading = true;
-    let translatedCount = 0;
-    let skippedArabicCount = 0;
-
     if (btn) {
       btn.disabled = true;
-      btn.textContent = `جاري الترجمة (0/${segs.length})...`;
+      btn.textContent = "جاري ترجمة النص بالكامل...";
     }
 
     try {
-      for (let i = 0; i < segs.length; i++) {
-        const seg = segs[i];
-        const sid = String(seg.id);
-        const src = String(seg.text || seg.matched_text || "").trim();
-        const existing = (state.sceneTranslations || {})[sid];
-
-        if (existing && existing.source === src && existing.ar) {
-          if (btn) btn.textContent = `جاري الترجمة (${i + 1}/${segs.length})...`;
-          continue;
-        }
-
-        if (isMostlyArabicText(src)) {
-          skippedArabicCount += 1;
-          const res = await fetch(`/api/projects/${encodeURIComponent(p.id)}/translate-scenes`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ segment_id: seg.id }),
-          });
-          const data = await res.json().catch(() => null);
-          if (data?.scene_translations?.items) {
-            state.sceneTranslations = data.scene_translations.items;
-          }
-          if (state.view === "motion" && state.motionCurrentSegId != null) {
-            updateMotionCaptionDom(state.motionCurrentSegId);
-          }
-          if (btn) btn.textContent = `جاري الترجمة (${i + 1}/${segs.length})...`;
-          continue;
-        }
-
-        const res = await fetch(`/api/projects/${encodeURIComponent(p.id)}/translate-scenes`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ segment_id: seg.id }),
-        });
-        const data = await res.json().catch(() => null);
-        if (data?.scene_translations?.items) {
-          state.sceneTranslations = data.scene_translations.items;
-          if (state.view === "motion" && state.motionCurrentSegId != null) {
-            updateMotionCaptionDom(state.motionCurrentSegId);
-          }
-        }
-        if (!res.ok || !data?.ok) {
-          toast(data?.error || "تعذر ترجمة المشهد عبر الذكاء الاصطناعي.", "error");
-          return;
-        }
-        translatedCount += 1;
-        if (btn) btn.textContent = `جاري الترجمة (${i + 1}/${segs.length})...`;
+      const res = await fetch(`/api/projects/${encodeURIComponent(p.id)}/translate-scenes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ raw_text: rawVal }),
+      });
+      const data = await res.json().catch(() => null);
+      if (data?.scene_translations?.items) {
+        state.sceneTranslations = data.scene_translations.items;
       }
-
-      if (translatedCount > 0) {
-        toast(`تمت ترجمة ${translatedCount} مشهد وحفظها مع المشروع ✓`, "success");
-      } else if (skippedArabicCount === segs.length) {
-        toast("جميع المشاهد باللغة العربية بالفعل ✓", "info");
+      if (!res.ok || !data?.ok) {
+        toast(data?.error || "تعذر ترجمة النص عبر الذكاء الاصطناعي.", "error");
+        return;
+      }
+      const trPreviewBox = document.getElementById("inputs-translation-preview");
+      if (trPreviewBox) {
+        const previewSegs = parsed.segments.length ? parsed.segments : (state.cuts?.segments || []);
+        trPreviewBox.innerHTML = renderInputsTranslationPreviewHtml(previewSegs);
+      }
+      const tCount = Number(data.translated_count || 0);
+      if (tCount > 0) {
+        toast(`تمت ترجمة النص بالكامل وتوزيعه على ${tCount} مشهد بنقرة واحدة ✓`, "success");
+      } else if (data.skipped_arabic) {
+        toast("النص بالكامل باللغة العربية بالفعل ✓", "info");
       } else {
-        toast("جميع المشاهد مترجمة ومحفوظة بالفعل ✓", "info");
+        toast("النص مترجم وموزّع على جميع المشاهد بالفعل ✓", "info");
       }
     } catch {
       toast("تعذر الاتصال بخدمة الترجمة. تحقق من الإنترنت ومفتاح الـ API.", "error");
     } finally {
       state.sceneTranslationsLoading = false;
-      const b = document.getElementById("btn-translate-scenes");
+      const b = document.getElementById("btn-translate-script");
       if (b) {
         b.disabled = false;
-        b.textContent = "ترجمة المشاهد";
-      }
-      if (state.view === "motion" && state.motionCurrentSegId != null) {
-        updateMotionCaptionDom(state.motionCurrentSegId);
+        b.textContent = "ترجمة النص";
       }
     }
   }
@@ -2456,7 +2471,6 @@
           <p class="section-subtitle">انتقل لأي مشهد مباشرة (مثل #22) بدون أي إجبار. انقر على الصورة لوضع النقطة الزرقاء ثم اضغط «تحريك المشهد» للمعاينة الفورية.</p>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
-          <button class="btn" id="btn-translate-scenes" ${state.sceneTranslationsLoading ? "disabled" : ""}>ترجمة المشاهد</button>
           ${hasNextTab ? `<button class="btn" id="btn-next-motion-tab">التالي: ${MOTION_TABS[currTabIdx + 1].label} ←</button>` : ""}
           <button class="btn btn-primary btn-lg" id="btn-motion-export">متابعة إلى المؤثرات الصوتية ←</button>
         </div>
@@ -2708,11 +2722,6 @@
           }
           playLiveMotionPreview(currItem.segment_id, assignments[sidKey], dVal);
         };
-      }
-
-      const translateBtn = document.getElementById("btn-translate-scenes");
-      if (translateBtn) {
-        translateBtn.onclick = translateAllScenesSequentially;
       }
 
       const snapZoomBtn = document.getElementById("btn-snap-zoom-now");
