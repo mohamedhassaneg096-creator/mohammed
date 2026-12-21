@@ -851,8 +851,27 @@ async def api_update_cut_start(project_id: str, seg_id: int, payload: Dict[str, 
 
 @app.put("/api/projects/{project_id}/motions")
 async def api_save_motions(project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    timing_mode = str(payload.get("timing_mode") or "continuous")
+    if timing_mode not in ("continuous", "hold_last_10"):
+        timing_mode = "continuous"
+    try:
+        trans_dur = float(payload.get("transition_duration", 0.4))
+    except (TypeError, ValueError):
+        trans_dur = 0.4
+    trans_dur = max(0.3, min(0.5, trans_dur))
+    try:
+        g_strength = float(payload.get("global_strength", 7))
+    except (TypeError, ValueError):
+        g_strength = 7.0
+    try:
+        snap_pct = float(payload.get("snap_zoom_pct", 30))
+    except (TypeError, ValueError):
+        snap_pct = 30.0
     motions = {
-        "global_strength": float(payload.get("global_strength", 15)),
+        "global_strength": max(1.0, min(40.0, g_strength)),
+        "snap_zoom_pct": max(5.0, min(60.0, snap_pct)),
+        "timing_mode": timing_mode,
+        "transition_duration": round(trans_dur, 2),
         "assignments": payload.get("assignments") or {},
     }
     save_motions(project_id, motions)

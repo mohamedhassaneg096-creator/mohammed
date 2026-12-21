@@ -4,11 +4,17 @@
   "use strict";
 
   const MOTION_TABS = [
-    { id: "zoom_in", label: "Zoom In", ar: "تقريب", icon: "⊕" },
-    { id: "zoom_out", label: "Zoom Out", ar: "تبعيد", icon: "⊖" },
-    { id: "left", label: "Left", ar: "تحريك لليسار", icon: "⇠" },
-    { id: "right", label: "Right", ar: "تحريك لليمين", icon: "⇢" },
-    { id: "snap_zoom", label: "حركة خاطفة", ar: "حركة خاطفة", icon: "⚡" },
+    { id: "zoom_in", label: "تقريب", ar: "تقريب", icon: "⊕", key: "W" },
+    { id: "zoom_out", label: "تبعيد", ar: "تبعيد", icon: "⊖", key: "S" },
+    { id: "left", label: "← شمال", ar: "شمال", icon: "←", key: "A" },
+    { id: "right", label: "يمين →", ar: "يمين", icon: "→", key: "D" },
+    { id: "snap_zoom", label: "حركة خاطفة", ar: "حركة خاطفة", icon: "⚡", key: "Shift" },
+    { id: "snap_chain", label: "وصل خاطف", ar: "وصل خاطف", icon: "⤳", key: "R" },
+  ];
+
+  const SNAP_MOTION_TYPES = new Set(["snap_zoom", "snap_chain"]);
+  const TRANSITION_OPTIONS_FALLBACK = [
+    { id: "cut", label: "قطع (بدون انتقال)" },
   ];
 
   const RESOURCE_MODES = {
@@ -32,7 +38,7 @@
     transcript: null,
     cuts: null,
     timeline: null,
-    motions: { global_strength: 15, assignments: {} },
+    motions: { global_strength: 7, snap_zoom_pct: 30, timing_mode: "continuous", transition_duration: 0.4, assignments: {} },
     sfxPlan: { master_sfx_pct: 25, max_sfx_pct: 35, ducking_enabled: true, placements: [] },
     sfxLibrary: [],
     sfxLibTotal: 0,
@@ -63,6 +69,7 @@
     motionTab: "zoom_in",
     motionCurrentSegId: null,
     motionHistory: [],
+    showMotionGrid: false,
     previewVideoUrl: null,
     liveAnimRaf: null,
     liveAnimatingSegId: null,
@@ -495,7 +502,14 @@
     state.transcript = data.transcript || null;
     state.cuts = data.cuts;
     state.timeline = data.timeline;
-    state.motions = data.motions || { global_strength: 15, assignments: {} };
+    const rawMotions = data.motions || {};
+    state.motions = {
+      global_strength: Number(rawMotions.global_strength ?? 7),
+      snap_zoom_pct: Number(rawMotions.snap_zoom_pct ?? 30),
+      timing_mode: rawMotions.timing_mode === "hold_last_10" ? "hold_last_10" : "continuous",
+      transition_duration: Number(rawMotions.transition_duration ?? 0.4),
+      assignments: rawMotions.assignments && typeof rawMotions.assignments === "object" ? rawMotions.assignments : {},
+    };
     state.sfxPlan = data.sfx_plan || defaultSfxPlan();
     state.sceneTranslations = data.scene_translations?.items || {};
     state.sceneTranslationsLoading = false;
@@ -2196,7 +2210,10 @@
     const hud = document.getElementById("live-anim-hud");
     if (hud) hud.classList.add("hidden");
     const audioBtn = document.getElementById("btn-play-motion-audio");
-    if (audioBtn) audioBtn.textContent = "▶ تشغيل مع الصوت";
+    if (audioBtn) {
+      audioBtn.textContent = "▶ تشغيل مع الصوت (Space)";
+      audioBtn.classList.remove("is-playing");
+    }
   }
 
   async function playLiveMotionPreview(segId, motionCfg, durationSec, audioOpts = null) {
@@ -2206,25 +2223,29 @@
 
     const withAudio = Boolean(audioOpts && audioOpts.withAudio);
     const dir = motionCfg?.type || state.motionTab || "zoom_in";
+    const isSnap = SNAP_MOTION_TYPES.has(dir);
     const fx = Math.max(0, Math.min(1, Number(motionCfg?.x ?? 0.5)));
     const fy = Math.max(0, Math.min(1, Number(motionCfg?.y ?? 0.5)));
-    const strengthPct = Math.max(5, Math.min(45, Number(motionCfg?.strength ?? state.motions.global_strength ?? 15)));
-    const motionDurMs = Math.max(1500, Math.min(6000, Number(durationSec || 3.5) * 1000));
+    const strengthPct = isSnap
+      ? Math.max(5, Math.min(60, Number(motionCfg?.snap_zoom_pct ?? state.motions.snap_zoom_pct ?? 30)))
+      : Math.max(1, Math.min(40, Number(motionCfg?.strength ?? state.motions.global_strength ?? 7)));
+    const timingMode = motionCfg?.timing_mode || state.motions.timing_mode || "continuous";
     const startSec = Math.max(0, Number(audioOpts?.startSec || 0));
     const endSec = Math.max(startSec, Number(audioOpts?.endSec || startSec));
-    const sceneAudioDurMs = withAudio && endSec > startSec ? (endSec - startSec) * 1000 : 0;
-    const totalDurMs = withAudio ? Math.max(motionDurMs, sceneAudioDurMs) : motionDurMs;
+    const sceneDurMs = Math.max(250, Number(durationSec || (endSec > startSec ? endSec - startSec : 3.5)) * 1000);
+    const motionDurMs = sceneDurMs;
+    const totalDurMs = sceneDurMs;
 
-    const maxScale = dir === "snap_zoom"
-      ? 1 + Math.min(0.85, (strengthPct / 100) * 2.2)
-      : 1 + Math.min(0.6, (strengthPct / 100) * 1.6);
+    const wZoomed = Math.max(0.4, Math.min(0.99, 1 - strengthPct / 100));
+    const maxScale = 1 / wZoomed;
 
     state.liveAnimatingSegId = segId;
     state.liveAnimWithAudio = withAudio;
 
     const audioBtn = document.getElementById("btn-play-motion-audio");
-    if (audioBtn && withAudio) {
-      audioBtn.textContent = "■ إيقاف التشغيل";
+    if (audioBtn) {
+      audioBtn.textContent = "■ إيقاف التشغيل (Space)";
+      audioBtn.classList.add("is-playing");
     }
 
     const hud = document.getElementById("live-anim-hud");
@@ -2232,7 +2253,7 @@
     if (hud && hudTxt) {
       const mMeta = MOTION_TABS.find((t) => t.id === dir);
       const labelPrefix = withAudio ? "🔊 " : "";
-      hudTxt.textContent = `${labelPrefix}${mMeta ? mMeta.icon + " " + mMeta.label : dir} · ${(motionDurMs / 1000).toFixed(1)}s`;
+      hudTxt.textContent = `${labelPrefix}${mMeta ? mMeta.icon + " " + mMeta.label : dir} · ${(sceneDurMs / 1000).toFixed(1)} ث`;
       hud.classList.remove("hidden");
     }
 
@@ -2355,24 +2376,24 @@
       let elapsed = now - startTs;
       if (audioReadyEl && !audioReadyEl.paused && Number.isFinite(audioReadyEl.currentTime)) {
         const audioElapsedMs = (audioReadyEl.currentTime - audioClipBaseOffset) * 1000;
-        if (audioElapsedMs >= 0 && elapsed < sceneAudioDurMs) {
+        if (audioElapsedMs >= 0 && elapsed < sceneDurMs) {
           elapsed = Math.max(elapsed, audioElapsedMs);
         }
         if (audioClipStopAtSec !== null && audioReadyEl.currentTime >= audioClipStopAtSec) {
           try { audioReadyEl.pause(); } catch { /* ignore */ }
         }
       }
-      const p = Math.min(1, Math.max(0, elapsed / motionDurMs));
+      const rawP = Math.min(1, Math.max(0, elapsed / motionDurMs));
+      const p = timingMode === "hold_last_10" ? Math.min(1, rawP / 0.9) : rawP;
       let s = 1;
       let tx = 0;
       let ty = 0;
 
-      if (dir === "snap_zoom") {
-        // Fast punch-in over first ~0.55s then gentle hold/zoom
-        const snapRatio = Math.min(0.4, 550 / motionDurMs);
-        const e = p <= snapRatio
-          ? 0.92 * easeOutCubic(p / snapRatio)
-          : 0.92 + 0.08 * smoothstep((p - snapRatio) / Math.max(0.01, 1 - snapRatio));
+      if (dir === "snap_zoom" || dir === "snap_chain") {
+        const snapRatio = Math.min(0.45, 200 / motionDurMs);
+        const e = rawP <= snapRatio
+          ? easeOutCubic(rawP / snapRatio)
+          : 1;
         s = 1 + (maxScale - 1) * e;
         imgEl.style.transformOrigin = `${(fx * 100).toFixed(1)}% ${(fy * 100).toFixed(1)}%`;
       } else if (dir === "zoom_in") {
@@ -2407,6 +2428,11 @@
     state.liveAnimRaf = requestAnimationFrame(tick);
   }
 
+  function clearPlayBtnPlayingClass() {
+    const audioBtn = document.getElementById("btn-play-motion-audio");
+    if (audioBtn) audioBtn.classList.remove("is-playing");
+  }
+
   async function saveMotionsNow() {
     if (!state.project) return;
     try {
@@ -2419,6 +2445,7 @@
 
   function renderMotion(outlet) {
     stopLiveMotionPreview();
+    clearPlayBtnPlayingClass();
     const p = state.project;
     const allImages = getImageItems();
     if (!allImages.length) {
@@ -2426,19 +2453,15 @@
         <div class="empty-state">
           <div class="empty-icon">✨</div>
           <h3>لا توجد صور لتطبيق الحركات عليها</h3>
-          <p style="color:var(--text-2);margin-bottom:18px">المشاهد الحالية عبارة عن مقاطع فيديو فقط (أو لم يتم تركيب المشاهد بعد). يمكنك التصدير مباشرة.</p>
-          <button class="btn btn-primary btn-lg" id="btn-motion-skip-export">متابعة إلى المؤثرات الصوتية ←</button>
+          <p style="color:var(--text-2);margin-bottom:18px">المشاهد الحالية عبارة عن مقاطع فيديو فقط (أو لم يتم تركيب المشاهد بعد).</p>
         </div>`;
-      document.getElementById("btn-motion-skip-export").onclick = async () => {
-        await saveMotionsNow();
-        await navigate("sfx");
-      };
       return;
     }
 
     const assignments = state.motions.assignments || {};
-    const globalStrength = Number(state.motions.global_strength ?? 15);
-    const defaultDur = Number(p.settings?.default_motion_duration ?? 3.5);
+    const globalStrength = Math.max(1, Math.min(40, Number(state.motions.global_strength ?? 7)));
+    const globalSnapPct = Math.max(5, Math.min(60, Number(state.motions.snap_zoom_pct ?? 30)));
+    const globalTimingMode = state.motions.timing_mode === "hold_last_10" ? "hold_last_10" : "continuous";
     const eligible = allImages;
 
     let currIdx = eligible.findIndex((x) => Number(x.segment_id) === Number(state.motionCurrentSegId));
@@ -2448,145 +2471,154 @@
     }
     const currItem = currIdx >= 0 ? eligible[currIdx] : null;
     const currAssign = currItem ? assignments[String(currItem.segment_id)] : null;
-    const currDur = Number(currAssign?.duration ?? defaultDur);
+    const currDurSec = Math.max(0.1, Number(currItem?.duration || 3.5));
+    const activeMode = state.motionTab || "zoom_in";
+    const effNormalPct = Number(currAssign && !SNAP_MOTION_TYPES.has(currAssign.type) && currAssign.strength != null ? currAssign.strength : globalStrength);
+    const effSnapPct = Number(currAssign && SNAP_MOTION_TYPES.has(currAssign.type) && currAssign.snap_zoom_pct != null ? currAssign.snap_zoom_pct : globalSnapPct);
+    const effTimingMode = currAssign?.timing_mode || globalTimingMode;
+    const currTrans = String(currAssign?.transition_after || "cut");
+    const currPoints = Array.isArray(currAssign?.points) && currAssign.points.length
+      ? currAssign.points
+      : (currAssign ? [{ x: currAssign.x ?? 0.5, y: currAssign.y ?? 0.5 }] : []);
+    const splitCount = Math.max(1, currPoints.length || (activeMode === "snap_chain" ? 2 : 1));
+    const splitDurSec = currDurSec / splitCount;
 
-    const tabsHtml = MOTION_TABS.map((t) => {
-      const countInTab = allImages.filter((it) => assignments[String(it.segment_id)]?.type === t.id).length;
-      return `<button class="seg-tab ${state.motionTab === t.id ? "active" : ""}" data-mtab="${t.id}">
-        <span>${t.icon}</span>
-        <span>${t.label}</span>
-        <span class="tabular" style="opacity:0.85">${countInTab}/${allImages.length}</span>
+    const modeButtonsHtml = MOTION_TABS.map((t) => {
+      const isAct = activeMode === t.id;
+      return `<button type="button" class="ms2-mode-btn ${isAct ? "active" : ""}" data-mtab="${t.id}">
+        <span>${esc(t.label)}</span>
+        <span class="ms2-keycap">${esc(t.key)}</span>
       </button>`;
     }).join("");
 
-    const currTabIdx = getTabIndex(state.motionTab);
-    const hasNextTab = currTabIdx < MOTION_TABS.length - 1;
-    const animatedCount = allImages.filter((it) => Boolean(assignments[String(it.segment_id)]?.type)).length;
     const capLines = currItem ? getMotionSceneCaptionLines(currItem.segment_id) : { arLine: "", origLine: "" };
+    const splitChipsHtml = Array.from({ length: splitCount }).map(
+      () => `<span class="ms2-split-chip tabular">${splitDurSec.toFixed(1)} ث</span>`
+    ).join("");
+
+    const transOptsHtml = TRANSITION_OPTIONS_FALLBACK.map(
+      (o) => `<option value="${esc(o.id)}" ${currTrans === o.id ? "selected" : ""}>${esc(o.label)}</option>`
+    ).join("");
 
     outlet.innerHTML = `
-      <div class="section-header">
-        <div>
-          <h1 class="section-title">4. استوديو الحركات — حرية كاملة بدون ترتيب (<span class="tabular">${animatedCount}/${allImages.length}</span> متحرك)</h1>
-          <p class="section-subtitle">انتقل لأي مشهد مباشرة (مثل #22) بدون أي إجبار. انقر على الصورة لوضع النقطة الزرقاء ثم اضغط «تحريك المشهد» للمعاينة الفورية.</p>
-        </div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap">
-          ${hasNextTab ? `<button class="btn" id="btn-next-motion-tab">التالي: ${MOTION_TABS[currTabIdx + 1].label} ←</button>` : ""}
-          <button class="btn btn-primary btn-lg" id="btn-motion-export">متابعة إلى المؤثرات الصوتية ←</button>
-        </div>
-      </div>
-
-      <div class="motion-toolbar">
-        <div class="segmented-tabs" role="tablist">${tabsHtml}</div>
-        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px">
-            <span>قوة الحركة:</span>
-            <input type="range" id="global-strength-slider" min="5" max="40" step="1" value="${globalStrength}" />
-            <span class="tabular mono" id="global-strength-val">${globalStrength}%</span>
-          </label>
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px">
-            <span>مدة الحركة:</span>
-            <input type="range" id="item-duration-slider" min="2" max="6" step="0.5" value="${currDur.toFixed(1)}" />
-            <span class="tabular mono" id="item-duration-val">${currDur.toFixed(1)}s</span>
-          </label>
-        </div>
-      </div>
-
-      ${currItem ? `
-        <div class="motion-controls-bar">
-          <div class="meta-line" style="font-size:14px;color:var(--text)">
-            <strong class="tabular">صورة ${currIdx + 1} من ${eligible.length}</strong>
-            <span>·</span>
-            <span>مشهد <strong class="tabular">#${currItem.segment_id}</strong></span>
-            <span>·</span>
-            <span class="mono">${Number(currItem.duration).toFixed(1)}s</span>
-            ${currAssign?.type ? `<span class="conf-badge conf-high">${MOTION_TABS.find((t) => t.id === currAssign.type)?.icon || ""} ${esc(MOTION_TABS.find((t) => t.id === currAssign.type)?.label || currAssign.type)}</span>` : `<span class="conf-badge conf-mid">بدون حركة بعد</span>`}
-          </div>
-
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <button class="btn btn-sm btn-primary" id="btn-play-motion-audio" title="تشغيل المشهد بالحركة المختارة مع الصوت والمؤثرات الصوتية">▶ تشغيل مع الصوت</button>
-            <button class="btn btn-sm" id="btn-animate-scene-now">▶ تحريك المشهد</button>
-            <button class="btn btn-sm" id="btn-snap-zoom-now" title="تطبيق حركة خاطفة سريعة على النقطة المحددة">⚡ حركة خاطفة</button>
-            ${currAssign ? `
-              <label style="display:flex;align-items:center;gap:6px;font-size:13px">
-                <span>القوة:</span>
-                <input type="range" id="item-strength-slider" min="5" max="40" step="1" value="${Number(currAssign.strength ?? globalStrength)}" />
-                <span class="tabular mono" id="item-strength-val">${Number(currAssign.strength ?? globalStrength)}%</span>
-              </label>
-              <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
-                <input type="checkbox" id="item-ease-toggle" ${currAssign.ease !== false ? "checked" : ""} />
-                <span>تخفيف (Ease)</span>
-              </label>
-              <button class="btn btn-sm" id="btn-preview-motion">تصيير MP4</button>
-              <button class="btn btn-sm btn-danger" id="btn-clear-dot">مسح النقطة</button>
-            ` : `<span style="font-size:12.5px;color:var(--text-2)">انقر على الصورة لوضع النقطة الزرقاء ثم حرّك المشهد</span>`}
+      <div class="ms2-wrap">
+        <div class="ms2-header">
+          <div class="ms2-title-row">
+            <h1 class="ms2-title">4. استوديو الحركات</h1>
+            ${currItem ? `
+              <div class="ms2-meta">
+                <span class="tabular">صورة ${currIdx + 1} من ${eligible.length}</span>
+                <span>·</span>
+                <span class="tabular">مشهد #${currItem.segment_id}</span>
+                <span>·</span>
+                <span class="tabular">${currDurSec.toFixed(1)} ث</span>
+              </div>
+            ` : ""}
           </div>
         </div>
 
-        <div class="motion-stage-wrap">
-          <button class="nav-circle-btn" id="btn-prev-img" ${currIdx <= 0 ? "disabled" : ""} title="الصورة السابقة (→)">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg>
-          </button>
+        <div class="ms2-toolbar">
+          <div class="ms2-mode-group" role="tablist">${modeButtonsHtml}</div>
+          <div class="ms2-top-pct" title="نسبة التحريك للزوم واليمين والشمال (الافتراضي 7%)">
+            <span>نسبة التحريك</span>
+            <div class="ms2-stepper">
+              <button type="button" class="ms2-step-btn" id="btn-normal-pct-minus" aria-label="تقليل نسبة التحريك">−</button>
+              <span class="ms2-step-val tabular" id="normal-pct-val">${Math.round(effNormalPct)}%</span>
+              <button type="button" class="ms2-step-btn" id="btn-normal-pct-plus" aria-label="زيادة نسبة التحريك">+</button>
+            </div>
+          </div>
+        </div>
 
-          <div class="motion-stage">
-            ${state.previewVideoUrl ? `
-              <div style="width:100%;max-width:740px;text-align:center">
-                <video src="${esc(state.previewVideoUrl)}" controls autoplay loop style="width:100%;max-height:48vh;border-radius:8px;background:#000"></video>
-                <div style="margin-top:8px">
-                  <button class="btn btn-sm" id="btn-close-preview">العودة لنقطة التركيز</button>
+        ${currItem ? `
+          <div class="ms2-main-grid">
+            <div class="ms2-stage-panel">
+              <div class="ms2-stage-row">
+                <button type="button" class="ms2-nav-btn" id="btn-prev-img" ${currIdx <= 0 ? "disabled" : ""} title="الصورة السابقة (→)">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="9 18 15 12 9 6"/></svg>
+                </button>
+
+                <div class="ms2-viewport">
+                  <div class="ms2-image-box" id="stage-image-box">
+                    <img id="stage-preview-img" src="/api/projects/${esc(p.id)}/scene-file/${currItem.segment_id}" alt="مشهد ${currItem.segment_id}" />
+                    <div class="ms2-grid-overlay ${state.showMotionGrid ? "" : "hidden"}" id="ms2-grid-overlay"></div>
+                    <div id="live-anim-hud" class="live-anim-hud hidden">
+                      <span>● تشغيل حي</span>
+                      <span id="live-anim-label" class="mono"></span>
+                    </div>
+                    ${currAssign ? `
+                      <div class="focus-dot" id="focus-dot" style="left:${(Number(currAssign.x ?? 0.5) * 100).toFixed(2)}%;top:${(Number(currAssign.y ?? 0.5) * 100).toFixed(2)}%" title="اسحب لتحريك النقطة أو انقر عليها للحذف"></div>
+                    ` : ""}
+                  </div>
+                </div>
+
+                <button type="button" class="ms2-nav-btn" id="btn-next-img" ${currIdx >= eligible.length - 1 ? "disabled" : ""} title="الصورة التالية (←)">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"/></svg>
+                </button>
+              </div>
+
+              <div class="ms2-action-row">
+                <button type="button" class="ms2-small-btn ${state.showMotionGrid ? "active" : ""}" id="btn-toggle-grid">الشبكة</button>
+                <button type="button" class="ms2-small-btn" id="btn-undo-motion" ${state.motionHistory.length ? "" : "disabled"}>تراجع (Z)</button>
+                <button type="button" class="ms2-small-btn" id="btn-clear-dot" ${currAssign ? "" : "disabled"}>مسح النقاط (Delete)</button>
+                <span class="ms2-hint-inline">كل ضغطة = نقطة، والوقت يتقسم بالتساوي</span>
+              </div>
+
+              <button type="button" class="ms2-play-btn" id="btn-play-motion-audio" title="تشغيل المشهد بالحركة المختارة مع الصوت">▶ تشغيل مع الصوت (Space)</button>
+            </div>
+
+            <aside class="ms2-sidebar">
+              <div class="ms2-card">
+                <div class="ms2-card-title">مدة الحركة</div>
+                <button type="button" class="ms2-timing-btn ${effTimingMode === "continuous" ? "active" : ""}" data-timing="continuous">مستمرة طول المشهد</button>
+                <button type="button" class="ms2-timing-btn ${effTimingMode === "hold_last_10" ? "active" : ""}" data-timing="hold_last_10">تتحرك وتثبت في آخر 10%</button>
+              </div>
+
+              <div class="ms2-card ms2-card-row">
+                <div class="ms2-card-title">قرب الخاطفة</div>
+                <div class="ms2-stepper">
+                  <button type="button" class="ms2-step-btn" id="btn-snap-pct-minus" aria-label="تقليل قرب الخاطفة">−</button>
+                  <span class="ms2-step-val tabular" id="snap-pct-val">${Math.round(effSnapPct)}%</span>
+                  <button type="button" class="ms2-step-btn" id="btn-snap-pct-plus" aria-label="زيادة قرب الخاطفة">+</button>
                 </div>
               </div>
-            ` : `
-              <div class="stage-image-box" id="stage-image-box">
-                <img id="stage-preview-img" src="/api/projects/${esc(p.id)}/scene-file/${currItem.segment_id}" alt="مشهد ${currItem.segment_id}" />
-                <div id="live-anim-hud" class="live-anim-hud hidden">
-                  <span>● تشغيل حي</span>
-                  <span id="live-anim-label" class="mono"></span>
-                </div>
-                ${currAssign ? `
-                  <div class="focus-dot" id="focus-dot" style="left:${(currAssign.x * 100).toFixed(2)}%;top:${(currAssign.y * 100).toFixed(2)}%" title="اسحب لتحريك النقطة أو انقر عليها للحذف"></div>
-                ` : ""}
+
+              <div class="ms2-card">
+                <div class="ms2-card-title">تقسيم وقت المشهد</div>
+                <div class="ms2-split-chips">${splitChipsHtml}</div>
               </div>
-            `}
+
+              <div class="ms2-card">
+                <div class="ms2-card-title">الانتقال للمشهد التالي</div>
+                <select class="ms2-select" id="ms2-transition-select">${transOptsHtml}</select>
+                <button type="button" class="ms2-apply-all-btn" id="btn-apply-transition-all">طبّق على كل المشاهد</button>
+              </div>
+            </aside>
           </div>
 
-          <button class="nav-circle-btn" id="btn-next-img" ${currIdx >= eligible.length - 1 ? "disabled" : ""} title="الصورة التالية (←)">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="15 18 9 12 15 6"/></svg>
-          </button>
-        </div>
-
-        ${capLines.arLine || capLines.origLine ? `
-          <div class="motion-scene-caption" id="motion-scene-caption">
-            ${capLines.arLine ? `<div class="motion-caption-ar" dir="rtl">${esc(capLines.arLine)}</div>` : ""}
+          <div class="ms2-caption-bar ${capLines.origLine || capLines.arLine ? "" : "hidden"}" id="motion-scene-caption">
             ${capLines.origLine ? `<div class="motion-caption-orig" dir="auto">${esc(capLines.origLine)}</div>` : ""}
+            ${capLines.arLine ? `<div class="motion-caption-ar" dir="rtl">${esc(capLines.arLine)}</div>` : ""}
           </div>
-        ` : `<div class="motion-scene-caption hidden" id="motion-scene-caption"></div>`}
-      ` : ""}
+        ` : ""}
 
-      <div class="thumb-strip" id="motion-thumb-strip">
-        ${allImages.map((it) => {
-          const a = assignments[String(it.segment_id)];
-          const tabMeta = a ? MOTION_TABS.find((t) => t.id === a.type) : null;
-          const isActive = currItem && Number(currItem.segment_id) === Number(it.segment_id);
-          return `<div class="strip-item ${isActive ? "active" : ""} ${tabMeta ? "is-animated" : ""}" data-strip-seg="${it.segment_id}" title="مشهد #${it.segment_id}">
-            <img src="${esc(it.thumbnail_url || `/api/projects/${p.id}/scene-file/${it.segment_id}`)}" alt="#${it.segment_id}" />
-            <span class="strip-badge ${tabMeta ? "animated" : ""}">#${it.segment_id} ${tabMeta ? `✓ ${tabMeta.icon}` : "•"}</span>
-          </div>`;
-        }).join("")}
-      </div>
+        <div class="thumb-strip ms2-thumb-strip" id="motion-thumb-strip">
+          ${allImages.map((it) => {
+            const a = assignments[String(it.segment_id)];
+            const tabMeta = a ? MOTION_TABS.find((t) => t.id === a.type) : null;
+            const isActive = currItem && Number(currItem.segment_id) === Number(it.segment_id);
+            return `<div class="strip-item ${isActive ? "active" : ""} ${tabMeta ? "is-animated" : ""}" data-strip-seg="${it.segment_id}" title="مشهد #${it.segment_id}">
+              <img src="${esc(it.thumbnail_url || `/api/projects/${p.id}/scene-file/${it.segment_id}`)}" alt="#${it.segment_id}" />
+              <span class="strip-badge ${tabMeta ? "animated" : ""}">#${it.segment_id} ${tabMeta ? `✓ ${tabMeta.icon}` : "•"}</span>
+            </div>`;
+          }).join("")}
+        </div>
 
-      <div class="shortcut-bar">
-        <span>اختصارات:</span>
-        <span><span class="kbd">←</span> / <span class="kbd">Enter</span> التالية</span>
-        <span><span class="kbd">→</span> السابقة</span>
-        <span><span class="kbd">Space</span> تحريك المشهد</span>
-        <span><span class="kbd">Delete</span> مسح النقطة</span>
-        <span><span class="kbd">Z</span> تراجع</span>
-        <span><span class="kbd">1-5</span> نوع الحركة</span>
+        <div class="ms2-shortcut-bar">
+          <span>اختصارات: W تقريب · S تبعيد · D يمين · A شمال · Shift خاطفة · R وصل النقاط · Space تشغيل · Z تراجع · Delete مسح · Enter التالي</span>
+        </div>
       </div>
     `;
 
-    // Smooth auto-scroll bottom timeline strip so active scene is always centered/visible
     const activeStripEl = outlet.querySelector(`[data-strip-seg="${state.motionCurrentSegId}"]`);
     if (activeStripEl && activeStripEl.scrollIntoView) {
       requestAnimationFrame(() => {
@@ -2598,32 +2630,73 @@
       btn.onclick = () => {
         state.motionTab = btn.dataset.mtab;
         state.previewVideoUrl = null;
-        // Keep current image selected — never jump back!
         render();
       };
     });
 
-    const nextTabBtn = document.getElementById("btn-next-motion-tab");
-    if (nextTabBtn) {
-      nextTabBtn.onclick = () => {
-        state.motionTab = MOTION_TABS[currTabIdx + 1].id;
-        state.previewVideoUrl = null;
+    const adjustNormalPct = async (delta) => {
+      const next = Math.max(1, Math.min(40, Math.round(effNormalPct + delta)));
+      state.motions.global_strength = next;
+      if (currItem && assignments[String(currItem.segment_id)] && !SNAP_MOTION_TYPES.has(assignments[String(currItem.segment_id)].type)) {
+        assignments[String(currItem.segment_id)].strength = next;
+      }
+      const valEl = document.getElementById("normal-pct-val");
+      if (valEl) valEl.textContent = `${next}%`;
+      await saveMotionsNow();
+    };
+    const normalMinus = document.getElementById("btn-normal-pct-minus");
+    const normalPlus = document.getElementById("btn-normal-pct-plus");
+    if (normalMinus) normalMinus.onclick = () => adjustNormalPct(-1);
+    if (normalPlus) normalPlus.onclick = () => adjustNormalPct(1);
+
+    const adjustSnapPct = async (delta) => {
+      const next = Math.max(5, Math.min(60, Math.round(effSnapPct + delta)));
+      state.motions.snap_zoom_pct = next;
+      if (currItem && assignments[String(currItem.segment_id)] && SNAP_MOTION_TYPES.has(assignments[String(currItem.segment_id)].type)) {
+        assignments[String(currItem.segment_id)].snap_zoom_pct = next;
+      }
+      const valEl = document.getElementById("snap-pct-val");
+      if (valEl) valEl.textContent = `${next}%`;
+      await saveMotionsNow();
+    };
+    const snapMinus = document.getElementById("btn-snap-pct-minus");
+    const snapPlus = document.getElementById("btn-snap-pct-plus");
+    if (snapMinus) snapMinus.onclick = () => adjustSnapPct(-5);
+    if (snapPlus) snapPlus.onclick = () => adjustSnapPct(5);
+
+    outlet.querySelectorAll("[data-timing]").forEach((btn) => {
+      btn.onclick = async () => {
+        const mode = btn.dataset.timing === "hold_last_10" ? "hold_last_10" : "continuous";
+        state.motions.timing_mode = mode;
+        if (currItem && assignments[String(currItem.segment_id)]) {
+          assignments[String(currItem.segment_id)].timing_mode = mode;
+        }
         render();
+        await saveMotionsNow();
+      };
+    });
+
+    const gridBtn = document.getElementById("btn-toggle-grid");
+    if (gridBtn) {
+      gridBtn.onclick = () => {
+        state.showMotionGrid = !state.showMotionGrid;
+        gridBtn.classList.toggle("active", state.showMotionGrid);
+        const ov = document.getElementById("ms2-grid-overlay");
+        if (ov) ov.classList.toggle("hidden", !state.showMotionGrid);
       };
     }
 
-    document.getElementById("btn-motion-export").onclick = async () => {
-      await saveMotionsNow();
-      await navigate("sfx");
-    };
-
-    const gSlider = document.getElementById("global-strength-slider");
-    gSlider.oninput = () => {
-      const val = Number(gSlider.value);
-      state.motions.global_strength = val;
-      document.getElementById("global-strength-val").textContent = `${val}%`;
-    };
-    gSlider.onchange = saveMotionsNow;
+    const undoBtn = document.getElementById("btn-undo-motion");
+    if (undoBtn) {
+      undoBtn.onclick = async () => {
+        const last = state.motionHistory.pop();
+        if (!last) return;
+        if (last.prev) assignments[last.sidKey] = last.prev;
+        else delete assignments[last.sidKey];
+        render();
+        await saveMotionsNow();
+      };
+    }
 
     outlet.querySelectorAll("[data-strip-seg]").forEach((el) => {
       el.onclick = () => {
@@ -2638,20 +2711,6 @@
 
     if (currItem) {
       const sidKey = String(currItem.segment_id);
-
-      const durSlider = document.getElementById("item-duration-slider");
-      if (durSlider) {
-        durSlider.oninput = () => {
-          const val = Number(durSlider.value);
-          document.getElementById("item-duration-val").textContent = `${val.toFixed(1)}s`;
-          if (assignments[sidKey]) {
-            assignments[sidKey].duration = val;
-          }
-        };
-        durSlider.onchange = async () => {
-          if (assignments[sidKey]) await saveMotionsNow();
-        };
-      }
 
       const goPrev = () => {
         if (currIdx > 0) {
@@ -2668,25 +2727,63 @@
         }
       };
 
-      document.getElementById("btn-prev-img").onclick = goPrev;
-      document.getElementById("btn-next-img").onclick = goNext;
+      const prevBtnEl = document.getElementById("btn-prev-img");
+      const nextBtnEl = document.getElementById("btn-next-img");
+      if (prevBtnEl) prevBtnEl.onclick = goPrev;
+      if (nextBtnEl) nextBtnEl.onclick = goNext;
+
+      const transSel = document.getElementById("ms2-transition-select");
+      if (transSel) {
+        transSel.onchange = async () => {
+          const val = transSel.value || "cut";
+          const prev = assignments[sidKey] || {
+            type: state.motionTab || "zoom_in",
+            x: 0.5,
+            y: 0.5,
+            strength: globalStrength,
+            snap_zoom_pct: globalSnapPct,
+            timing_mode: globalTimingMode,
+            ease: true,
+          };
+          assignments[sidKey] = { ...prev, transition_after: val };
+          state.motions.assignments = assignments;
+          await saveMotionsNow();
+        };
+      }
+
+      const applyAllBtn = document.getElementById("btn-apply-transition-all");
+      if (applyAllBtn) {
+        applyAllBtn.onclick = async () => {
+          const val = transSel?.value || "cut";
+          allImages.forEach((it) => {
+            const k = String(it.segment_id);
+            const cur = assignments[k] || {};
+            assignments[k] = { ...cur, transition_after: val };
+          });
+          state.motions.assignments = assignments;
+          await saveMotionsNow();
+          toast("تم تطبيق الانتقال على كل المشاهد ✓", "success");
+        };
+      }
 
       const playAudioMotionBtn = document.getElementById("btn-play-motion-audio");
       if (playAudioMotionBtn) {
         playAudioMotionBtn.onclick = async () => {
-          if (state.liveAnimatingSegId === currItem.segment_id && state.liveAnimWithAudio) {
+          if (state.liveAnimatingSegId === currItem.segment_id) {
             stopLiveMotionPreview();
+            clearPlayBtnPlayingClass();
             return;
           }
-          const dVal = Number(durSlider?.value || currAssign?.duration || defaultDur);
-          if (!assignments[sidKey]) {
+          if (!assignments[sidKey] || !assignments[sidKey].type) {
             assignments[sidKey] = {
               type: state.motionTab || "zoom_in",
               x: 0.5,
               y: 0.5,
               strength: globalStrength,
+              snap_zoom_pct: globalSnapPct,
+              timing_mode: globalTimingMode,
               ease: true,
-              duration: dVal,
+              transition_after: assignments[sidKey]?.transition_after || "cut",
             };
             state.motions.assignments = assignments;
             await saveMotionsNow();
@@ -2694,63 +2791,12 @@
           }
           const sceneSeg = (state.cuts?.segments || []).find((s) => Number(s.id) === Number(currItem.segment_id));
           const startSec = Number(currItem.start ?? sceneSeg?.start ?? 0);
-          const endSec = Number(currItem.end ?? sceneSeg?.end ?? (startSec + Number(currItem.duration || dVal)));
-          playLiveMotionPreview(currItem.segment_id, assignments[sidKey], dVal, {
+          const endSec = Number(currItem.end ?? sceneSeg?.end ?? (startSec + currDurSec));
+          playLiveMotionPreview(currItem.segment_id, assignments[sidKey], currDurSec, {
             withAudio: true,
             startSec,
             endSec,
           });
-        };
-      }
-
-      const animateNowBtn = document.getElementById("btn-animate-scene-now");
-      if (animateNowBtn) {
-        animateNowBtn.onclick = async () => {
-          const dVal = Number(durSlider?.value || defaultDur);
-          if (!assignments[sidKey]) {
-            assignments[sidKey] = {
-              type: state.motionTab || "zoom_in",
-              x: 0.5,
-              y: 0.5,
-              strength: globalStrength,
-              ease: true,
-              duration: dVal,
-            };
-            state.motions.assignments = assignments;
-            await saveMotionsNow();
-            render();
-          }
-          playLiveMotionPreview(currItem.segment_id, assignments[sidKey], dVal);
-        };
-      }
-
-      const snapZoomBtn = document.getElementById("btn-snap-zoom-now");
-      if (snapZoomBtn) {
-        snapZoomBtn.onclick = async () => {
-          const prevCfg = assignments[sidKey];
-          state.motionHistory.push({ sidKey, prev: prevCfg ? { ...prevCfg } : null });
-          const dVal = Number(durSlider?.value || defaultDur);
-          assignments[sidKey] = {
-            type: "snap_zoom",
-            x: prevCfg?.x ?? 0.5,
-            y: prevCfg?.y ?? 0.5,
-            strength: prevCfg?.strength ?? Math.max(globalStrength, 18),
-            ease: true,
-            duration: dVal,
-          };
-          state.motions.assignments = assignments;
-          state.motionTab = "snap_zoom";
-          await saveMotionsNow();
-          render();
-          playLiveMotionPreview(currItem.segment_id, assignments[sidKey], dVal);
-        };
-      }
-
-      const closePrevBtn = document.getElementById("btn-close-preview");
-      if (closePrevBtn) {
-        closePrevBtn.onclick = () => {
-          state.previewVideoUrl = null;
-          render();
         };
       }
 
@@ -2772,13 +2818,16 @@
             });
           }
           const existing = assignments[sidKey] || {};
+          const mType = state.motionTab || "zoom_in";
           assignments[sidKey] = {
-            type: state.motionTab,
+            ...existing,
+            type: mType,
             x: Number(nx.toFixed(4)),
             y: Number(ny.toFixed(4)),
-            strength: existing.strength ?? null,
+            strength: SNAP_MOTION_TYPES.has(mType) ? (existing.strength ?? globalStrength) : (existing.strength ?? globalStrength),
+            snap_zoom_pct: existing.snap_zoom_pct ?? globalSnapPct,
+            timing_mode: existing.timing_mode || globalTimingMode,
             ease: existing.ease !== false,
-            duration: existing.duration ?? Number(durSlider?.value || defaultDur),
           };
           state.motions.assignments = assignments;
         };
@@ -2821,53 +2870,14 @@
         }
       }
 
-      const itemSlider = document.getElementById("item-strength-slider");
-      if (itemSlider) {
-        itemSlider.oninput = () => {
-          const val = Number(itemSlider.value);
-          assignments[sidKey].strength = val;
-          document.getElementById("item-strength-val").textContent = `${val}%`;
-        };
-        itemSlider.onchange = saveMotionsNow;
-      }
-
-      const easeChk = document.getElementById("item-ease-toggle");
-      if (easeChk) {
-        easeChk.onchange = async () => {
-          assignments[sidKey].ease = easeChk.checked;
-          await saveMotionsNow();
-        };
-      }
-
       const clearBtn = document.getElementById("btn-clear-dot");
       if (clearBtn) {
         clearBtn.onclick = async () => {
+          if (!assignments[sidKey]) return;
           state.motionHistory.push({ sidKey, prev: { ...assignments[sidKey] } });
           delete assignments[sidKey];
           render();
           await saveMotionsNow();
-        };
-      }
-
-      const prevBtn = document.getElementById("btn-preview-motion");
-      if (prevBtn) {
-        prevBtn.onclick = async () => {
-          prevBtn.disabled = true;
-          prevBtn.textContent = "جاري تجهيز MP4...";
-          try {
-            const res = await apiJson(`/api/projects/${p.id}/motions/preview`, "POST", {
-              segment_id: currItem.segment_id,
-              motion: assignments[sidKey],
-              global_strength: globalStrength,
-              duration: Number(durSlider?.value || defaultDur),
-            });
-            state.previewVideoUrl = res.preview_url;
-            render();
-          } catch (err) {
-            toast(err.message, "error");
-            prevBtn.disabled = false;
-            prevBtn.textContent = "تصيير MP4";
-          }
         };
       }
     }
@@ -2898,7 +2908,7 @@
       }
     } else if (e.key === " ") {
       e.preventDefault();
-      document.getElementById("btn-animate-scene-now")?.click();
+      document.getElementById("btn-play-motion-audio")?.click();
     } else if (e.key === "Delete" || e.key === "Backspace") {
       if (currItem && assignments[String(currItem.segment_id)]) {
         e.preventDefault();

@@ -73,7 +73,8 @@ function parseNumberedScriptLines(raw: string): Array<{ id: number; text: string
 }
 
 type Stage = 'inputs' | 'cuts' | 'scenes' | 'motion' | 'sfx' | 'export';
-type MotionType = 'zoom_in' | 'zoom_out' | 'left' | 'right' | 'snap_zoom';
+type MotionType = 'zoom_in' | 'zoom_out' | 'left' | 'right' | 'snap_zoom' | 'snap_chain';
+type MotionTimingMode = 'continuous' | 'hold_last_10';
 type ThemePreset = 'blue_night' | 'calm_forest' | 'daylight';
 type ResourceMode = 'light' | 'medium' | 'fast';
 
@@ -96,6 +97,10 @@ interface MotionAssignment {
   x: number;
   y: number;
   strength: number;
+  snapZoomPct?: number;
+  timingMode?: MotionTimingMode;
+  points?: Array<{ x: number; y: number }>;
+  transitionAfter?: string;
   ease: boolean;
   duration?: number;
 }
@@ -115,13 +120,16 @@ const THEME_OPTIONS: { id: ThemePreset; label: string }[] = [
   { id: 'daylight', label: 'نهار' },
 ];
 
-const MOTION_TABS: { id: MotionType; label: string; icon: string }[] = [
-  { id: 'zoom_in', label: 'Zoom In', icon: '⊕' },
-  { id: 'zoom_out', label: 'Zoom Out', icon: '⊖' },
-  { id: 'left', label: 'Left', icon: '⇠' },
-  { id: 'right', label: 'Right', icon: '⇢' },
-  { id: 'snap_zoom', label: 'حركة خاطفة', icon: '⚡' },
+const MOTION_TABS: { id: MotionType; label: string; icon: string; key: string }[] = [
+  { id: 'zoom_in', label: 'تقريب', icon: '⊕', key: 'W' },
+  { id: 'zoom_out', label: 'تبعيد', icon: '⊖', key: 'S' },
+  { id: 'left', label: '← شمال', icon: '←', key: 'A' },
+  { id: 'right', label: 'يمين →', icon: '→', key: 'D' },
+  { id: 'snap_zoom', label: 'حركة خاطفة', icon: '⚡', key: 'Shift' },
+  { id: 'snap_chain', label: 'وصل خاطف', icon: '⤳', key: 'R' },
 ];
+
+const SNAP_TYPES = new Set<MotionType>(['snap_zoom', 'snap_chain']);
 
 const RESOURCE_MODES: { id: ResourceMode; label: string; hint: string; cooldownMs: number }[] = [
   { id: 'light', label: 'خفيف', hint: 'موصى به — يريح المعالج والحرارة للملفات الطويلة', cooldownMs: 420 },
@@ -264,11 +272,15 @@ export default function App() {
   const [rawText, setRawText] = useState(INITIAL_SCRIPT);
   const [segments, setSegments] = useState<CutSegment[]>(INITIAL_SEGMENTS);
   const [motionTab, setMotionTab] = useState<MotionType>('zoom_in');
-  const [globalStrength, setGlobalStrength] = useState(15);
+  const [globalStrength, setGlobalStrength] = useState(7);
+  const [snapZoomPct, setSnapZoomPct] = useState(30);
+  const [motionTimingMode, setMotionTimingMode] = useState<MotionTimingMode>('continuous');
+  const [showMotionGrid, setShowMotionGrid] = useState(false);
+  const [motionHistory, setMotionHistory] = useState<Array<{ segId: number; prev: MotionAssignment | null }>>([]);
   const [motionDuration, setMotionDuration] = useState(3.5);
   const [resourceMode, setResourceMode] = useState<ResourceMode>('light');
   const [assignments, setAssignments] = useState<Record<number, MotionAssignment>>({
-    1: { type: 'zoom_in', x: 0.36, y: 0.42, strength: 15, ease: true, duration: 3.5 },
+    1: { type: 'zoom_in', x: 0.36, y: 0.42, strength: 7, snapZoomPct: 30, timingMode: 'continuous', transitionAfter: 'cut', ease: true },
   });
   const [currentImageId, setCurrentImageId] = useState<number>(1);
 
@@ -337,6 +349,8 @@ export default function App() {
       resourceMode?: ResourceMode;
       motionDuration?: number;
       globalStrength?: number;
+      snapZoomPct?: number;
+      motionTimingMode?: MotionTimingMode;
       renderedScenes?: Record<number, boolean>;
       sfxPlan?: SfxPlan;
       sceneTranslations?: Record<number, SceneTranslationEntry>;
@@ -354,6 +368,10 @@ export default function App() {
         if (saved.resourceMode) setResourceMode(saved.resourceMode);
         if (typeof saved.motionDuration === 'number') setMotionDuration(saved.motionDuration);
         if (typeof saved.globalStrength === 'number') setGlobalStrength(saved.globalStrength);
+        if (typeof saved.snapZoomPct === 'number') setSnapZoomPct(saved.snapZoomPct);
+        if (saved.motionTimingMode === 'hold_last_10' || saved.motionTimingMode === 'continuous') {
+          setMotionTimingMode(saved.motionTimingMode);
+        }
         if (saved.renderedScenes) setRenderedScenes(saved.renderedScenes);
         if (saved.sfxPlan) setSfxPlan(clampSfxPlan(saved.sfxPlan));
         if (saved.sceneTranslations) setSceneTranslations(saved.sceneTranslations);
@@ -379,13 +397,15 @@ export default function App() {
         resourceMode,
         motionDuration,
         globalStrength,
+        snapZoomPct,
+        motionTimingMode,
         renderedScenes,
         sfxPlan,
         sceneTranslations,
       }).then(() => setSavedLabel('تم الحفظ محلياً ✓'));
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [theme, projectName, rawText, segments, assignments, resourceMode, motionDuration, globalStrength, renderedScenes, sfxPlan, sceneTranslations]);
+  }, [theme, projectName, rawText, segments, assignments, resourceMode, motionDuration, globalStrength, snapZoomPct, motionTimingMode, renderedScenes, sfxPlan, sceneTranslations]);
 
   // Smoothly center the selected scene in the bottom timeline strip (free-order navigation)
   useEffect(() => {
@@ -598,12 +618,17 @@ export default function App() {
 
     const assigned = assignments[targetSegId];
     const mType: MotionType = overrideType ?? assigned?.type ?? motionTab;
+    const isSnap = SNAP_TYPES.has(mType);
     const fx = overrideFocus?.x ?? assigned?.x ?? 0.5;
     const fy = overrideFocus?.y ?? assigned?.y ?? 0.5;
-    const strength = (assigned?.strength ?? globalStrength) / 100;
-    const motionDur = Math.max(2.0, Math.min(6.0, assigned?.duration ?? motionDuration));
+    const pct = isSnap
+      ? Math.max(5, Math.min(60, assigned?.snapZoomPct ?? snapZoomPct))
+      : Math.max(1, Math.min(40, assigned?.strength ?? globalStrength));
+    const timingMode: MotionTimingMode = assigned?.timingMode ?? motionTimingMode;
+    const strength = pct / 100;
     const sceneSliceDur = Math.max(0.4, activeImage.end - activeImage.start);
-    const totalDur = withAudio ? Math.max(motionDur, sceneSliceDur) : motionDur;
+    const motionDur = sceneSliceDur;
+    const totalDur = sceneSliceDur;
     const useEase = assigned?.ease ?? true;
 
     let audioEl: HTMLAudioElement | null = null;
@@ -685,15 +710,23 @@ export default function App() {
           elapsedSec = Math.max(elapsedSec, audioEl.currentTime);
         }
       }
-      const u = Math.min(1, elapsedSec / motionDur);
-      const t = mType === 'snap_zoom' ? snapCurve(u) : useEase ? easeOutCubic(u) : u;
+      const rawU = Math.min(1, elapsedSec / motionDur);
+      const u = timingMode === 'hold_last_10' ? Math.min(1, rawU / 0.9) : rawU;
+      const t = isSnap
+        ? rawU <= Math.min(0.45, 0.2 / motionDur)
+          ? easeOutCubic(rawU / Math.min(0.45, 0.2 / motionDur))
+          : 1
+        : useEase
+          ? easeOutCubic(u)
+          : u;
 
-      const maxScale = mType === 'snap_zoom' ? 1.24 + strength * 0.55 : 1 + strength * 0.72;
+      const wZoomed = Math.max(0.4, Math.min(0.99, 1 - strength));
+      const maxScale = 1 / wZoomed;
       let scale = 1;
       let panX = 0;
       let panY = 0;
 
-      if (mType === 'zoom_in' || mType === 'snap_zoom') {
+      if (mType === 'zoom_in' || mType === 'snap_zoom' || mType === 'snap_chain') {
         scale = 1 + (maxScale - 1) * t;
         panX = (0.5 - fx) * (scale - 1) * 85;
         panY = (0.5 - fy) * (scale - 1) * 85;
@@ -702,13 +735,13 @@ export default function App() {
         panX = (0.5 - fx) * (scale - 1) * 85;
         panY = (0.5 - fy) * (scale - 1) * 85;
       } else if (mType === 'left') {
-        scale = 1 + Math.max(0.14, strength * 0.65);
-        panX = (1 - 2 * t) * 7.5;
-        panY = (0.5 - fy) * 8;
+        scale = maxScale;
+        panX = (0.5 - t) * strength * 100;
+        panY = (0.5 - fy) * strength * 60;
       } else if (mType === 'right') {
-        scale = 1 + Math.max(0.14, strength * 0.65);
-        panX = (-1 + 2 * t) * 7.5;
-        panY = (0.5 - fy) * 8;
+        scale = maxScale;
+        panX = (-0.5 + t) * strength * 100;
+        panY = (0.5 - fy) * strength * 60;
       }
 
       setLivePreviewElapsed(Math.min(totalDur, elapsedSec));
@@ -739,37 +772,22 @@ export default function App() {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = Number(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)).toFixed(3));
     const y = Number(Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)).toFixed(3));
+    const prevCfg = assignments[activeImage.id] ?? null;
+    setMotionHistory((h) => [...h, { segId: activeImage.id, prev: prevCfg ? { ...prevCfg } : null }]);
     setAssignments((prev) => ({
       ...prev,
       [activeImage.id]: {
+        ...(prev[activeImage.id] || {}),
         type: motionTab,
         x,
         y,
         strength: prev[activeImage.id]?.strength ?? globalStrength,
+        snapZoomPct: prev[activeImage.id]?.snapZoomPct ?? snapZoomPct,
+        timingMode: prev[activeImage.id]?.timingMode ?? motionTimingMode,
+        transitionAfter: prev[activeImage.id]?.transitionAfter ?? 'cut',
         ease: prev[activeImage.id]?.ease ?? true,
-        duration: prev[activeImage.id]?.duration ?? motionDuration,
       },
     }));
-  };
-
-  const applySnapZoomNow = () => {
-    if (!activeImage) return;
-    const curr = assignments[activeImage.id];
-    const x = curr?.x ?? 0.5;
-    const y = curr?.y ?? 0.5;
-    setMotionTab('snap_zoom');
-    setAssignments((prev) => ({
-      ...prev,
-      [activeImage.id]: {
-        type: 'snap_zoom',
-        x,
-        y,
-        strength: curr?.strength ?? globalStrength,
-        ease: true,
-        duration: curr?.duration ?? motionDuration,
-      },
-    }));
-    playInstantSceneMotion('snap_zoom', { x, y });
   };
 
   const handleSelectSceneFreeOrder = (seg: CutSegment) => {
@@ -1786,348 +1804,546 @@ export default function App() {
           </div>
         )}
 
-        {/* Stage 4: Free-Order Motion Studio + Instant Preview + Snap Zoom */}
-        {stage === 'motion' && (
-          <div>
-            <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
-              <div>
-                <h1 className="text-xl sm:text-2xl font-bold">4. حركات الصور (تنقّل حر ومعاينة فورية)</h1>
-                <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
-                  انتقل لأي مشهد بأي ترتيب دون قيود، ضع النقطة الزرقاء (<span dir="ltr" className="font-mono">#4C8DFF</span>)، وشغّل الحركة فوراً.
-                </p>
-              </div>
-              <div className="flex items-center gap-2.5 flex-wrap w-full sm:w-auto">
-                <button
-                  onClick={() => {
-                    stopLivePreview();
-                    setStage('sfx');
-                  }}
-                  className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-5 py-2.5 rounded-xl font-semibold cursor-pointer"
-                  style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
-                >
-                  متابعة إلى المؤثرات الصوتية ←
-                </button>
-              </div>
-            </div>
+        {/* Stage 4: Compact Motion Studio Redesign (Stage 1) */}
+        {stage === 'motion' && (() => {
+          const activeDurSec = activeImage ? Math.max(0.1, activeImage.end - activeImage.start) : 0;
+          const activeAssign = activeImage ? assignments[activeImage.id] : undefined;
+          const effNormalPct = activeAssign && !SNAP_TYPES.has(activeAssign.type)
+            ? activeAssign.strength ?? globalStrength
+            : globalStrength;
+          const effSnapPct = activeAssign && SNAP_TYPES.has(activeAssign.type)
+            ? activeAssign.snapZoomPct ?? snapZoomPct
+            : snapZoomPct;
+          const effTimingMode: MotionTimingMode = activeAssign?.timingMode ?? motionTimingMode;
+          const activePts = activeAssign?.points?.length
+            ? activeAssign.points
+            : activeAssign
+              ? [{ x: activeAssign.x, y: activeAssign.y }]
+              : [];
+          const splitCount = Math.max(1, activePts.length || (motionTab === 'snap_chain' ? 2 : 1));
+          const splitDurSec = activeDurSec / splitCount;
+          const isPlayingThis = activeImage ? livePreviewSegId === activeImage.id : false;
 
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-4">
+          const adjustNormalPct = (delta: number) => {
+            const next = Math.max(1, Math.min(40, Math.round(effNormalPct + delta)));
+            setGlobalStrength(next);
+            if (activeImage && activeAssign && !SNAP_TYPES.has(activeAssign.type)) {
+              setAssignments((prev) => ({
+                ...prev,
+                [activeImage.id]: { ...prev[activeImage.id], strength: next },
+              }));
+            }
+          };
+
+          const adjustSnapPct = (delta: number) => {
+            const next = Math.max(5, Math.min(60, Math.round(effSnapPct + delta)));
+            setSnapZoomPct(next);
+            if (activeImage && activeAssign && SNAP_TYPES.has(activeAssign.type)) {
+              setAssignments((prev) => ({
+                ...prev,
+                [activeImage.id]: { ...prev[activeImage.id], snapZoomPct: next },
+              }));
+            }
+          };
+
+          const handleSetTiming = (mode: MotionTimingMode) => {
+            setMotionTimingMode(mode);
+            if (activeImage && activeAssign) {
+              setAssignments((prev) => ({
+                ...prev,
+                [activeImage.id]: { ...prev[activeImage.id], timingMode: mode },
+              }));
+            }
+          };
+
+          const handleUndo = () => {
+            const last = motionHistory[motionHistory.length - 1];
+            if (!last) return;
+            setMotionHistory((h) => h.slice(0, -1));
+            setAssignments((prev) => {
+              const next = { ...prev };
+              if (last.prev) next[last.segId] = last.prev;
+              else delete next[last.segId];
+              return next;
+            });
+          };
+
+          const handleClearPoints = () => {
+            if (!activeImage || !activeAssign) return;
+            stopLivePreview();
+            setMotionHistory((h) => [...h, { segId: activeImage.id, prev: { ...activeAssign } }]);
+            setAssignments((prev) => {
+              const next = { ...prev };
+              delete next[activeImage.id];
+              return next;
+            });
+          };
+
+          return (
+            <div className="space-y-2.5">
+              {/* Header */}
+              <div className="flex items-baseline gap-3 flex-wrap">
+                <h1 className="text-xl font-bold">4. استوديو الحركات</h1>
+                {activeImage && (
+                  <div className="text-xs sm:text-sm tabular-nums flex items-center gap-1.5" style={{ color: 'var(--text-muted)' }}>
+                    <span>صورة {activeIdx + 1} من {imageSegments.length}</span>
+                    <span>·</span>
+                    <span>مشهد #{activeImage.id}</span>
+                    <span>·</span>
+                    <span>{activeDurSec.toFixed(1)} ث</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Compact top toolbar: 6 motion mode buttons + 7% normal motion stepper */}
               <div
-                className="inline-flex flex-wrap p-1 rounded-xl border gap-1.5"
+                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border"
                 style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
               >
-                {MOTION_TABS.map((t) => {
-                  const active = motionTab === t.id;
-                  const count = imageSegments.filter((i) => assignments[i.id]?.type === t.id).length;
-                  return (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {MOTION_TABS.map((t) => {
+                    const active = motionTab === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setMotionTab(t.id)}
+                        className="h-8 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                        style={{
+                          background: active ? 'var(--accent-btn)' : 'var(--bg-app)',
+                          borderColor: active ? 'var(--accent-btn)' : 'var(--border)',
+                          color: active ? 'var(--on-accent)' : 'var(--text-primary)',
+                        }}
+                      >
+                        <span>{t.label}</span>
+                        <span
+                          className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded leading-none border"
+                          style={{
+                            background: active ? 'rgba(11,18,32,0.16)' : 'rgba(255,255,255,0.06)',
+                            borderColor: active ? 'rgba(11,18,32,0.35)' : 'var(--border)',
+                          }}
+                        >
+                          {t.key}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="inline-flex items-center gap-2 text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
+                  <span>نسبة التحريك</span>
+                  <div className="inline-flex items-center gap-1.5">
                     <button
-                      key={t.id}
-                      onClick={() => setMotionTab(t.id)}
-                      className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:py-1.5 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5"
+                      type="button"
+                      onClick={() => adjustNormalPct(-1)}
+                      aria-label="تقليل نسبة التحريك"
+                      className="w-6 h-6 rounded-md border text-sm font-bold flex items-center justify-center cursor-pointer"
+                      style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                    >
+                      −
+                    </button>
+                    <span className="font-mono tabular-nums min-w-[34px] text-center" style={{ color: 'var(--text-primary)' }}>
+                      {Math.round(effNormalPct)}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => adjustNormalPct(1)}
+                      aria-label="زيادة نسبة التحريك"
+                      className="w-6 h-6 rounded-md border text-sm font-bold flex items-center justify-center cursor-pointer"
+                      style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Main 2-column grid (RTL: right = stage, left = sidebar cards) */}
+              {activeImage && (
+                <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_230px] gap-2.5 items-stretch">
+                  {/* Stage Panel */}
+                  <div
+                    className="rounded-xl border p-3 flex flex-col items-center justify-center gap-2.5 min-w-0"
+                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                  >
+                    <div className="w-full grid grid-cols-[32px_minmax(0,1fr)_32px] items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={activeIdx <= 0}
+                        onClick={() => activeIdx > 0 && handleSelectSceneFreeOrder(imageSegments[activeIdx - 1])}
+                        aria-label="المشهد السابق"
+                        className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-30"
+                        style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+
+                      <div className="w-full flex items-center justify-center">
+                        <div
+                          onClick={handleStageClick}
+                          className="relative w-full max-w-2xl aspect-video rounded-lg cursor-crosshair overflow-hidden select-none border"
+                          style={{ borderColor: 'var(--border)' }}
+                        >
+                          <div
+                            className="w-full h-full flex flex-col items-center justify-center text-white/95 text-lg sm:text-xl font-bold will-change-transform"
+                            style={{
+                              background: activeImage.color,
+                              transform: isPlayingThis ? liveTransform : 'scale(1)',
+                            }}
+                          >
+                            <span>مشهد #{activeImage.id} — {activeImage.sceneFile}</span>
+                            <span className="text-xs font-normal text-white/75 mt-1">
+                              {activeAssign
+                                ? `الحركة: ${MOTION_TABS.find((t) => t.id === activeAssign.type)?.label}`
+                                : 'انقر في أي نقطة لاختيار موضع التركيز'}
+                            </span>
+                          </div>
+
+                          {showMotionGrid && (
+                            <div
+                              className="absolute inset-0 pointer-events-none"
+                              style={{
+                                backgroundImage:
+                                  'linear-gradient(to right, rgba(255,255,255,0.28) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.28) 1px, transparent 1px)',
+                                backgroundSize: '33.333% 33.333%',
+                              }}
+                            />
+                          )}
+
+                          {isPlayingThis && (
+                            <div className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-md bg-black/70 text-white text-[11px] font-mono tabular-nums pointer-events-none">
+                              {livePreviewWithAudio ? '🔊 صوت + حركة' : '▶ عرض مباشر'} · {livePreviewElapsed.toFixed(1)} / {activeDurSec.toFixed(1)}ث
+                            </div>
+                          )}
+
+                          {activeAssign && (
+                            <div
+                              className="absolute w-6 h-6 -translate-x-1/2 -translate-y-1/2 rounded-full border-[3px] border-white focus-dot-pulse pointer-events-none flex items-center justify-center text-[10px] font-bold text-white"
+                              style={{
+                                background: '#4C8DFF',
+                                left: `${activeAssign.x * 100}%`,
+                                top: `${activeAssign.y * 100}%`,
+                              }}
+                            />
+                          )}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={activeIdx >= imageSegments.length - 1}
+                        onClick={() => activeIdx < imageSegments.length - 1 && handleSelectSceneFreeOrder(imageSegments[activeIdx + 1])}
+                        aria-label="المشهد التالي"
+                        className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer disabled:opacity-30"
+                        style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    {/* Compact Action Row */}
+                    <div className="flex items-center justify-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => setShowMotionGrid((v) => !v)}
+                        className="h-7 px-3 rounded-lg border text-xs font-semibold cursor-pointer"
+                        style={{
+                          background: showMotionGrid ? 'rgba(108,155,255,0.16)' : 'var(--bg-app)',
+                          borderColor: showMotionGrid ? 'var(--accent)' : 'var(--border)',
+                          color: showMotionGrid ? 'var(--accent)' : 'var(--text-primary)',
+                        }}
+                      >
+                        الشبكة
+                      </button>
+                      <button
+                        type="button"
+                        disabled={motionHistory.length === 0}
+                        onClick={handleUndo}
+                        className="h-7 px-3 rounded-lg border text-xs font-semibold cursor-pointer disabled:opacity-40"
+                        style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                      >
+                        تراجع (Z)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!activeAssign}
+                        onClick={handleClearPoints}
+                        className="h-7 px-3 rounded-lg border text-xs font-semibold cursor-pointer disabled:opacity-40"
+                        style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                      >
+                        مسح النقاط (Delete)
+                      </button>
+                      <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        كل ضغطة = نقطة، والوقت يتقسم بالتساوي
+                      </span>
+                    </div>
+
+                    {/* Green Play With Audio Button */}
+                    <button
+                      type="button"
+                      onClick={() => (isPlayingThis ? stopLivePreview() : playInstantSceneMotion(undefined, undefined, true))}
+                      className="h-10 min-w-[200px] px-5 rounded-xl font-bold text-sm cursor-pointer inline-flex items-center justify-center gap-2"
                       style={{
-                        background: active ? 'var(--accent-btn)' : 'transparent',
-                        color: active ? 'var(--on-accent)' : 'var(--text-muted)',
+                        background: isPlayingThis ? 'var(--warning-text, #F4B860)' : 'var(--success-text, #57D39B)',
+                        color: '#06201B',
                       }}
                     >
-                      <span>{t.icon}</span>
-                      <span>{t.label}</span>
-                      <span className="tabular-nums opacity-85">{count}</span>
+                      {isPlayingThis ? (
+                        <>
+                          <Square className="w-3.5 h-3.5" />
+                          إيقاف التشغيل (Space)
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3.5 h-3.5" />
+                          تشغيل مع الصوت (Space)
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Left Sidebar Cards */}
+                  <aside className="flex flex-col gap-2.5">
+                    <div
+                      className="rounded-xl border p-3 flex flex-col gap-2"
+                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="text-xs font-bold">مدة الحركة</div>
+                      <button
+                        type="button"
+                        onClick={() => handleSetTiming('continuous')}
+                        className="h-8 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer"
+                        style={{
+                          background: effTimingMode === 'continuous' ? 'rgba(108,155,255,0.16)' : 'var(--bg-app)',
+                          borderColor: effTimingMode === 'continuous' ? 'var(--accent)' : 'var(--border)',
+                          color: effTimingMode === 'continuous' ? 'var(--text-primary)' : 'var(--text-muted)',
+                        }}
+                      >
+                        مستمرة طول المشهد
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSetTiming('hold_last_10')}
+                        className="h-8 px-2.5 rounded-lg border text-xs font-semibold cursor-pointer"
+                        style={{
+                          background: effTimingMode === 'hold_last_10' ? 'rgba(108,155,255,0.16)' : 'var(--bg-app)',
+                          borderColor: effTimingMode === 'hold_last_10' ? 'var(--accent)' : 'var(--border)',
+                          color: effTimingMode === 'hold_last_10' ? 'var(--text-primary)' : 'var(--text-muted)',
+                        }}
+                      >
+                        تتحرك وتثبت في آخر 10%
+                      </button>
+                    </div>
+
+                    <div
+                      className="rounded-xl border p-3 flex items-center justify-between gap-2"
+                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="text-xs font-bold">قرب الخاطفة</div>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => adjustSnapPct(-5)}
+                          aria-label="تقليل قرب الخاطفة"
+                          className="w-6 h-6 rounded-md border text-sm font-bold flex items-center justify-center cursor-pointer"
+                          style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                        >
+                          −
+                        </button>
+                        <span className="font-mono tabular-nums text-xs font-bold min-w-[34px] text-center">
+                          {Math.round(effSnapPct)}%
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => adjustSnapPct(5)}
+                          aria-label="زيادة قرب الخاطفة"
+                          className="w-6 h-6 rounded-md border text-sm font-bold flex items-center justify-center cursor-pointer"
+                          style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+
+                    <div
+                      className="rounded-xl border p-3 flex flex-col gap-2"
+                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="text-xs font-bold">تقسيم وقت المشهد</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {Array.from({ length: splitCount }).map((_, idx) => (
+                          <span
+                            key={idx}
+                            className="flex-1 min-w-[54px] h-7 px-2 rounded-lg text-[11px] font-mono font-bold tabular-nums flex items-center justify-center border"
+                            style={{ background: 'rgba(108,155,255,0.14)', borderColor: 'rgba(108,155,255,0.35)' }}
+                          >
+                            {splitDurSec.toFixed(1)} ث
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div
+                      className="rounded-xl border p-3 flex flex-col gap-2"
+                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    >
+                      <div className="text-xs font-bold">الانتقال للمشهد التالي</div>
+                      <select
+                        value={activeAssign?.transitionAfter || 'cut'}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setAssignments((prev) => ({
+                            ...prev,
+                            [activeImage.id]: {
+                              ...(prev[activeImage.id] || {
+                                type: motionTab,
+                                x: 0.5,
+                                y: 0.5,
+                                strength: globalStrength,
+                                snapZoomPct,
+                                timingMode: motionTimingMode,
+                                ease: true,
+                              }),
+                              transitionAfter: val,
+                            },
+                          }));
+                        }}
+                        className="w-full h-8 px-2 rounded-lg border text-xs"
+                        style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                      >
+                        <option value="cut">قطع (بدون انتقال)</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const val = activeAssign?.transitionAfter || 'cut';
+                          setAssignments((prev) => {
+                            const next = { ...prev };
+                            imageSegments.forEach((img) => {
+                              next[img.id] = {
+                                ...(next[img.id] || {
+                                  type: motionTab,
+                                  x: 0.5,
+                                  y: 0.5,
+                                  strength: globalStrength,
+                                  snapZoomPct,
+                                  timingMode: motionTimingMode,
+                                  ease: true,
+                                }),
+                                transitionAfter: val,
+                              };
+                            });
+                            return next;
+                          });
+                        }}
+                        className="w-full h-7 px-2 rounded-lg border text-[11px] font-semibold cursor-pointer"
+                        style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                      >
+                        طبّق على كل المشاهد
+                      </button>
+                    </div>
+                  </aside>
+                </div>
+              )}
+
+              {/* Caption Strip: Original text above, Arabic translation below */}
+              {activeImage && (() => {
+                const rawSrc = (activeImage.text || activeImage.matchedText || '').trim();
+                const cached = sceneTranslations[activeImage.id];
+                const hasArabic = /[\u0600-\u06FF]/.test(rawSrc);
+                const arText =
+                  cached && cached.source === rawSrc
+                    ? cached.ar
+                    : hasArabic
+                      ? rawSrc
+                      : translatingScenes
+                        ? 'جاري الترجمة...'
+                        : '';
+                const origText =
+                  cached && cached.source === rawSrc
+                    ? hasArabic
+                      ? cached.en
+                      : rawSrc || cached.en
+                    : hasArabic
+                      ? cached?.en || ''
+                      : rawSrc;
+
+                if (!arText && !origText) return null;
+                return (
+                  <div
+                    data-testid="motion-scene-caption"
+                    className="rounded-xl border px-4 py-2.5 space-y-1"
+                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                  >
+                    {origText && (
+                      <div className="text-sm font-medium leading-relaxed" dir="auto">
+                        {origText}
+                      </div>
+                    )}
+                    {arText && (
+                      <div className="text-base font-bold leading-relaxed" style={{ color: 'var(--text-muted)' }} dir="rtl">
+                        {arText}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Auto-scrolling Bottom Thumbnail Strip */}
+              <div
+                className="p-2 rounded-xl border flex gap-2 overflow-x-auto smooth-scroll-x"
+                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+              >
+                {imageSegments.map((img) => {
+                  const a = assignments[img.id];
+                  const tMeta = a ? MOTION_TABS.find((t) => t.id === a.type) : null;
+                  const isSel = activeImage?.id === img.id;
+                  return (
+                    <button
+                      key={img.id}
+                      ref={(el) => {
+                        thumbRefs.current[img.id] = el;
+                      }}
+                      onClick={() => handleSelectSceneFreeOrder(img)}
+                      className="relative w-24 h-14 rounded-lg shrink-0 border-2 overflow-hidden flex flex-col items-center justify-center text-white text-xs font-bold cursor-pointer"
+                      style={{
+                        background: img.color,
+                        borderColor: isSel ? 'var(--accent)' : a ? 'var(--success-text)' : 'var(--border)',
+                      }}
+                    >
+                      <span className="tabular-nums text-[11px]">#{img.id}</span>
+                      <span
+                        className="text-[10px] px-1 py-0.5 rounded mt-0.5 leading-none"
+                        style={{
+                          background: a ? 'rgba(87,211,155,0.22)' : 'rgba(0,0,0,0.45)',
+                          color: a ? '#A8F5CF' : '#CBD5E1',
+                        }}
+                      >
+                        {tMeta ? `${tMeta.icon} ✓` : '•'}
+                      </span>
                     </button>
                   );
                 })}
               </div>
 
-              <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-4 text-xs w-full md:w-auto">
-                <label className="flex items-center gap-3 w-full sm:w-auto">
-                  <span className="shrink-0 font-semibold">القوة:</span>
-                  <input
-                    type="range"
-                    min={5}
-                    max={40}
-                    value={globalStrength}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      setGlobalStrength(v);
-                      if (activeImage && assignments[activeImage.id]) {
-                        setAssignments((prev) => ({
-                          ...prev,
-                          [activeImage.id]: { ...prev[activeImage.id], strength: v },
-                        }));
-                      }
-                    }}
-                    className="flex-1 sm:w-32"
-                  />
-                  <span className="font-mono tabular-nums w-10 text-left">{globalStrength}%</span>
-                </label>
-
-                <label className="flex items-center gap-3 w-full sm:w-auto">
-                  <span className="shrink-0 font-semibold">مدة الحركة:</span>
-                  <input
-                    type="range"
-                    min={2}
-                    max={6}
-                    step={0.5}
-                    value={motionDuration}
-                    onChange={(e) => {
-                      const d = Number(e.target.value);
-                      setMotionDuration(d);
-                      if (activeImage && assignments[activeImage.id]) {
-                        setAssignments((prev) => ({
-                          ...prev,
-                          [activeImage.id]: { ...prev[activeImage.id], duration: d },
-                        }));
-                      }
-                    }}
-                    className="flex-1 sm:w-32"
-                  />
-                  <span className="font-mono tabular-nums w-10 text-left">{motionDuration.toFixed(1)}ث</span>
-                </label>
+              {/* Shortcuts Footer */}
+              <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                اختصارات: W تقريب · S تبعيد · D يمين · A شمال · Shift خاطفة · R وصل النقاط · Space تشغيل · Z تراجع · Delete مسح · Enter التالي
               </div>
             </div>
-
-            {activeImage && (
-              <div className="grid grid-cols-2 sm:grid-cols-[44px_1fr_44px] items-center gap-2.5 sm:gap-3 mb-4">
-                <button
-                  disabled={activeIdx <= 0}
-                  onClick={() =>
-                    activeIdx > 0 && handleSelectSceneFreeOrder(imageSegments[activeIdx - 1])
-                  }
-                  aria-label="المشهد السابق"
-                  className="order-2 sm:order-1 w-full h-12 sm:w-11 sm:h-11 rounded-xl sm:rounded-full border flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer disabled:opacity-35"
-                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                >
-                  <ChevronRight className="w-5 h-5" />
-                  <span className="sm:hidden">السابق</span>
-                </button>
-
-                <div
-                  className="col-span-2 sm:col-span-1 order-1 sm:order-2 rounded-2xl border p-3 sm:p-4 flex flex-col items-center justify-center"
-                  style={{ background: '#08090C', borderColor: 'var(--border)' }}
-                >
-                  <div className="w-full flex flex-wrap items-center justify-between gap-2 text-xs mb-3 text-slate-300">
-                    <span className="tabular-nums font-semibold">
-                      صورة {activeIdx + 1} من {imageSegments.length} · مشهد #{activeImage.id}
-                    </span>
-                    <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
-                      {livePreviewSegId === activeImage.id && livePreviewWithAudio ? (
-                        <button
-                          onClick={stopLivePreview}
-                          className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-3.5 py-2 sm:px-3 sm:py-1 rounded-lg bg-slate-700 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Square className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                          إيقاف التشغيل ({livePreviewElapsed.toFixed(1)}ث)
-                        </button>
-                      ) : (
-                        <button
-                          onClick={() => playInstantSceneMotion(undefined, undefined, true)}
-                          className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-3.5 py-2 sm:px-3 sm:py-1 rounded-lg font-semibold flex items-center gap-1.5 cursor-pointer"
-                          style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
-                        >
-                          <Play className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                          تشغيل مع الصوت
-                        </button>
-                      )}
-
-                      {livePreviewSegId === activeImage.id && !livePreviewWithAudio ? (
-                        <button
-                          onClick={stopLivePreview}
-                          className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-3.5 py-2 sm:px-3 sm:py-1 rounded-lg bg-slate-700 text-white font-semibold flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Square className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                          إيقاف العرض ({livePreviewElapsed.toFixed(1)}ث)
-                        </button>
-                      ) : (
-                        <button
-                          onClick={() => playInstantSceneMotion(undefined, undefined, false)}
-                          className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-3.5 py-2 sm:px-3 sm:py-1 rounded-lg border font-semibold flex items-center gap-1.5 cursor-pointer"
-                          style={{ borderColor: 'var(--border)', background: 'var(--bg-surface)', color: 'var(--text-primary)' }}
-                        >
-                          <Play className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                          تحريك المشهد
-                        </button>
-                      )}
-
-                      <button
-                        onClick={applySnapZoomNow}
-                        className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-3 sm:py-1 rounded-lg border font-semibold flex items-center gap-1 cursor-pointer"
-                        style={{
-                          borderColor: 'var(--accent)',
-                          color: '#E8EDF3',
-                          background: 'rgba(108,155,255,0.18)',
-                        }}
-                      >
-                        <Zap className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                        حركة خاطفة
-                      </button>
-
-                      {assignments[activeImage.id] && (
-                        <button
-                          onClick={() => {
-                            stopLivePreview();
-                            setAssignments((prev) => {
-                              const next = { ...prev };
-                              delete next[activeImage.id];
-                              return next;
-                            });
-                          }}
-                          className="min-h-[44px] sm:min-h-0 px-3 py-2 sm:px-2.5 sm:py-1 rounded-lg bg-red-500/20 text-red-300 flex items-center gap-1 cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5 sm:w-3 sm:h-3" />
-                          مسح النقطة
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Stage Preview Viewport with live requestAnimationFrame Zoom/Pan */}
-                  <div
-                    onClick={handleStageClick}
-                    className="relative w-full max-w-xl aspect-video rounded-lg cursor-crosshair overflow-hidden select-none"
-                  >
-                    <div
-                      className="w-full h-full flex flex-col items-center justify-center text-white/95 text-lg sm:text-xl font-bold will-change-transform"
-                      style={{
-                        background: activeImage.color,
-                        transform: livePreviewSegId === activeImage.id ? liveTransform : 'scale(1)',
-                      }}
-                    >
-                      <span>مشهد #{activeImage.id} — {activeImage.sceneFile}</span>
-                      <span className="text-xs font-normal text-white/70 mt-1">
-                        {assignments[activeImage.id]
-                          ? `الحركة: ${
-                              MOTION_TABS.find((t) => t.id === assignments[activeImage.id].type)?.label
-                            }`
-                          : 'انقر في أي نقطة لاختيار موضع التركيز'}
-                      </span>
-                    </div>
-
-                    {livePreviewSegId === activeImage.id && (
-                      <div className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-md bg-black/70 text-white text-[11px] font-mono tabular-nums pointer-events-none">
-                        {livePreviewWithAudio ? '🔊 صوت + حركة' : '▶ عرض مباشر'} · {livePreviewElapsed.toFixed(1)} /{' '}
-                        {(livePreviewWithAudio
-                          ? Math.max(
-                              Math.max(2.0, Math.min(6.0, assignments[activeImage.id]?.duration ?? motionDuration)),
-                              Math.max(0.4, activeImage.end - activeImage.start)
-                            )
-                          : Math.max(2.0, Math.min(6.0, assignments[activeImage.id]?.duration ?? motionDuration))
-                        ).toFixed(1)}ث
-                      </div>
-                    )}
-
-                    {assignments[activeImage.id] && (
-                      <div
-                        className="absolute w-7 h-7 sm:w-6 sm:h-6 -translate-x-1/2 -translate-y-1/2 rounded-full border-[3px] border-white focus-dot-pulse pointer-events-none"
-                        style={{
-                          background: '#4C8DFF',
-                          left: `${assignments[activeImage.id].x * 100}%`,
-                          top: `${assignments[activeImage.id].y * 100}%`,
-                        }}
-                      />
-                    )}
-                  </div>
-                </div>
-
-                <button
-                  disabled={activeIdx >= imageSegments.length - 1}
-                  onClick={() =>
-                    activeIdx < imageSegments.length - 1 &&
-                    handleSelectSceneFreeOrder(imageSegments[activeIdx + 1])
-                  }
-                  aria-label="المشهد التالي"
-                  className="order-3 w-full h-12 sm:w-11 sm:h-11 rounded-xl sm:rounded-full border flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer disabled:opacity-35"
-                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                >
-                  <span className="sm:hidden">التالي</span>
-                  <ChevronLeft className="w-5 h-5" />
-                </button>
-              </div>
-            )}
-
-            {activeImage && (() => {
-              const rawSrc = (activeImage.text || activeImage.matchedText || '').trim();
-              const cached = sceneTranslations[activeImage.id];
-              const hasArabic = /[\u0600-\u06FF]/.test(rawSrc);
-              const arText =
-                cached && cached.source === rawSrc
-                  ? cached.ar
-                  : hasArabic
-                    ? rawSrc
-                    : translatingScenes
-                      ? 'جاري الترجمة...'
-                      : '';
-              const origText =
-                cached && cached.source === rawSrc
-                  ? hasArabic
-                    ? cached.en
-                    : rawSrc || cached.en
-                  : hasArabic
-                    ? cached?.en || ''
-                    : rawSrc;
-
-              if (!arText && !origText) return null;
-              return (
-                <div
-                  data-testid="motion-scene-caption"
-                  className="rounded-xl border px-5 py-4 mb-4 space-y-1.5"
-                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                >
-                  {arText && (
-                    <div className="text-xl sm:text-2xl font-bold leading-relaxed" dir="rtl">
-                      {arText}
-                    </div>
-                  )}
-                  {origText && (
-                    <div className="text-sm sm:text-base leading-relaxed" style={{ color: 'var(--text-muted)' }} dir="auto">
-                      {origText}
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-
-            {/* Auto-scrolling Bottom Thumbnail Strip with Clear Animated Badges */}
-            <div
-              className="p-2.5 rounded-xl border flex gap-2.5 overflow-x-auto smooth-scroll-x"
-              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-            >
-              {imageSegments.map((img) => {
-                const a = assignments[img.id];
-                const tMeta = a ? MOTION_TABS.find((t) => t.id === a.type) : null;
-                const isSel = activeImage?.id === img.id;
-                return (
-                  <button
-                    key={img.id}
-                    ref={(el) => {
-                      thumbRefs.current[img.id] = el;
-                    }}
-                    onClick={() => handleSelectSceneFreeOrder(img)}
-                    className="relative w-32 h-20 sm:w-28 sm:h-16 rounded-lg shrink-0 border-2 overflow-hidden flex flex-col items-center justify-center text-white text-xs font-bold cursor-pointer transition-transform"
-                    style={{
-                      background: img.color,
-                      borderColor: isSel ? 'var(--accent)' : a ? 'var(--success-text)' : 'var(--border)',
-                    }}
-                  >
-                    <span className="tabular-nums text-sm sm:text-xs">#{img.id}</span>
-                    <span
-                      className="text-[11px] sm:text-[10px] px-1.5 py-0.5 rounded mt-0.5"
-                      style={{
-                        background: a ? 'rgba(87,211,155,0.22)' : 'rgba(0,0,0,0.45)',
-                        color: a ? '#A8F5CF' : '#CBD5E1',
-                      }}
-                    >
-                      {tMeta ? `${tMeta.icon} متحرك` : 'بانتظار'}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Stage 5: Sound Effects (المؤثرات الصوتية) */}
         {stage === 'sfx' && (
           <SfxStage
             segments={segments}
-            assignments={assignments}
+            assignments={Object.fromEntries(
+              Object.entries(assignments).map(([k, v]) => [
+                k,
+                { ...v, type: v.type === 'snap_chain' ? 'snap_zoom' : v.type },
+              ])
+            )}
             globalStrength={globalStrength}
             audioDuration={audioDuration}
             audioBuffer={audioBuffer}

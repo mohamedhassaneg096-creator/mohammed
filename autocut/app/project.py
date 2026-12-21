@@ -24,8 +24,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "height": 1080,
     "fps": 30,
     "max_video_speed_change": 2.0,
-    "default_motion_strength": 15,  # Section 5 specifies 15% default (5-40% range)
-    "default_motion_duration": 3.5, # Default live/preview motion duration (3-4s)
+    "default_motion_strength": 7,   # Default 7% for zoom/pan motions (snap uses snap_zoom_pct=30%)
+    "default_motion_duration": 3.5, # Legacy fallback only; motion duration = scene duration
     "background_fill": "blurred",    # "blurred" | "black"
     "slowmo_smooth": "off",          # "off" | "blend" | "mci"
     "resource_mode": "light",        # "light" (default) | "medium" | "fast"
@@ -250,9 +250,25 @@ def save_motions(project_id: str, motions: Dict[str, Any], projects_root: Option
 def load_motions(project_id: str, projects_root: Optional[Path] = None) -> Dict[str, Any]:
     pdir = get_project_dir(project_id, projects_root)
     data = _read_json(pdir / "motions.json")
-    if not data:
-        return {"global_strength": 15, "assignments": {}}
-    return data
+    if not data or not isinstance(data, dict):
+        return {
+            "global_strength": 7,
+            "snap_zoom_pct": 30,
+            "timing_mode": "continuous",
+            "transition_duration": 0.4,
+            "assignments": {},
+        }
+    merged = {
+        "global_strength": 7,
+        "snap_zoom_pct": 30,
+        "timing_mode": "continuous",
+        "transition_duration": 0.4,
+        "assignments": {},
+    }
+    merged.update(data)
+    if not isinstance(merged.get("assignments"), dict):
+        merged["assignments"] = {}
+    return merged
 
 
 def save_scene_translations(project_id: str, data: Dict[str, Any], projects_root: Optional[Path] = None) -> None:
