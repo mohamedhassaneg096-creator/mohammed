@@ -1,4 +1,4 @@
-# AutoCut — Local Semi-Automatic Video Assembly Tool (v1.4.2 · Windows CPU)
+# AutoCut — Local Semi-Automatic Video Assembly Tool (v1.4.5 · Windows CPU)
 
 AutoCut assembles a horizontal 16:9 MP4 video from one untouched narration audio track, an **externally imported transcript** (JSON / SRT / VTT from **Vibe** or whisper.cpp), numbered text cues (`1..N`), and a folder of numbered images and/or videos — running **100% locally and offline on Windows CPU** with zero paid APIs or in-app transcription overhead.
 
