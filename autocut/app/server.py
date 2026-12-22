@@ -68,8 +68,12 @@ from .sfx import (
     save_sfx_plan,
 )
 from .sfx_ai import (
+    DEFAULT_FREELLM_BASE_URL,
     FREE_LLM_MODELS,
+    has_arabic_chars,
     is_mostly_arabic,
+    normalize_base_url,
+    normalize_provider,
     plan_sfx_placements_ai,
     suggest_sfx_names_ai,
     test_ai_connection,
@@ -1007,6 +1011,42 @@ async def api_preview_motion(project_id: str, payload: Dict[str, Any]) -> Dict[s
     }
 
 
+def _resolve_ai_cfg(payload: Dict[str, Any]) -> Dict[str, str]:
+    saved_ai = load_global_settings().get("ai_sfx") or {}
+    provider = normalize_provider(payload.get("provider") or saved_ai.get("provider") or "gemini")
+    raw_base = payload.get("base_url")
+    base_url = (
+        str(raw_base).strip()
+        if isinstance(raw_base, str) and raw_base.strip()
+        else str(saved_ai.get("base_url") or DEFAULT_FREELLM_BASE_URL).strip()
+    )
+    raw_key = payload.get("api_key")
+    if payload.get("clear_api_key"):
+        api_key = ""
+    elif raw_key is None or str(raw_key).strip() in ("", "__KEEP__"):
+        api_key = str(saved_ai.get("api_key") or "").strip()
+        if not api_key and provider == "gemini":
+            api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    else:
+        api_key = str(raw_key).strip()
+
+    default_model = "gemini-4-hydrogen" if provider == "gemini" else ""
+    raw_model = payload.get("model")
+    model = (
+        str(raw_model).strip()
+        if isinstance(raw_model, str) and raw_model.strip()
+        else str(saved_ai.get("model") or default_model).strip()
+    )
+    if provider == "gemini" and model not in ("gemini-4-hydrogen", "gemini-3.1-flash-lite"):
+        model = "gemini-4-hydrogen"
+    return {
+        "provider": provider,
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": model,
+    }
+
+
 @app.post("/api/projects/{project_id}/translate-scenes")
 async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Translate the full numbered script/scenes in ONE batch call and split per scene ID in scene_translations.json."""
@@ -1025,7 +1065,7 @@ async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]
     cuts = load_cuts(project_id) or {}
     segments = cuts.get("segments") or []
 
-    # Support Stage 1 (Inputs): if cuts haven't been matched yet or raw_text was updated, parse numbered script directly
+    # Always prefer parsing the full numbered script when present so batch context stays intact
     script_text = (raw_text_override if isinstance(raw_text_override, str) else meta.get("raw_text") or "").strip()
     if script_text and (isinstance(raw_text_override, str) or not segments):
         parsed_script = parse_numbered_segments(script_text)
@@ -1048,7 +1088,13 @@ async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]
             continue
         shash = hashlib.sha1(src.encode("utf-8")).hexdigest()[:16]
         prev = items.get(sid)
-        if prev and prev.get("source_hash") == shash and prev.get("ar"):
+        # Re-translate if previous cached row wasn't actually Arabic for non-Arabic source
+        if (
+            prev
+            and prev.get("source_hash") == shash
+            and prev.get("ar")
+            and (is_mostly_arabic(src) or has_arabic_chars(prev.get("ar", "")))
+        ):
             continue
         if is_mostly_arabic(src):
             items[sid] = {
@@ -1068,42 +1114,43 @@ async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]
     if not to_translate:
         return {"ok": True, "translated_count": 0, "scene_translations": {"items": items}}
 
-    saved_ai = load_global_settings().get("ai_sfx") or {}
-    raw_key = payload.get("api_key")
-    api_key = (
-        (saved_ai.get("api_key") or os.environ.get("GEMINI_API_KEY", ""))
-        if (raw_key is None or raw_key == "__KEEP__")
-        else str(raw_key).strip()
-    )
-    model = str(payload.get("model") or saved_ai.get("model") or "gemini-4-hydrogen").strip()
-
-    if not api_key:
+    cfg = _resolve_ai_cfg(payload)
+    if cfg["provider"] == "gemini" and not cfg["api_key"]:
         if saved_arabic:
             save_scene_translations(project_id, {"items": items})
         return {
             "ok": False,
             "missing_key": True,
-            "error": "يرجى إدخال وحفظ مفتاح الـ API أولاً من إعدادات الذكاء الاصطناعي.",
+            "error": "يرجى إدخال وحفظ مفتاح Google AI Studio API أولاً من إعدادات الذكاء الاصطناعي (أو التبديل إلى FreeLLM).",
             "scene_translations": {"items": items},
         }
 
     try:
         batch_res = translate_scenes_ai(
-            api_key=api_key,
+            api_key=cfg["api_key"],
             scenes=[{"id": row["id"], "text": row["text"]} for row in to_translate],
-            model=model,
+            model=cfg["model"],
+            provider=cfg["provider"],
+            base_url=cfg["base_url"],
         )
         translated_count = 0
         for row in to_translate:
             sid = row["id"]
-            ar = (batch_res.get(sid) or {}).get("ar") or row["text"]
-            items[sid] = {
-                "source_hash": row["hash"],
-                "source": row["text"],
-                "ar": ar,
-                "en": row["text"],
+            ar = str((batch_res.get(sid) or {}).get("ar") or "").strip()
+            if ar and has_arabic_chars(ar):
+                items[sid] = {
+                    "source_hash": row["hash"],
+                    "source": row["text"],
+                    "ar": ar,
+                    "en": row["text"],
+                }
+                translated_count += 1
+        if translated_count == 0:
+            return {
+                "ok": False,
+                "error": "لم يُرجِع مزود الذكاء الاصطناعي ترجمة عربية فعلية. جرّب نموذجاً آخر أو تحقق من الاتصال.",
+                "scene_translations": {"items": items},
             }
-            translated_count += 1
         save_scene_translations(project_id, {"items": items})
         return {"ok": True, "translated_count": translated_count, "scene_translations": {"items": items}}
     except (ValueError, ConnectionError, RuntimeError) as exc:
@@ -1559,10 +1606,7 @@ def api_get_sfx_audio(sfx_id: str):
 @app.post("/api/sfx-library/suggest-names")
 async def api_suggest_sfx_names(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     payload = payload or {}
-    saved_ai = load_global_settings().get("ai_sfx") or {}
-    raw_key = payload.get("api_key")
-    api_key = saved_ai.get("api_key", "") if (raw_key is None or raw_key == "__KEEP__") else str(raw_key).strip()
-    model = str(payload.get("model") or saved_ai.get("model") or "gemini-4-hydrogen").strip()
+    cfg = _resolve_ai_cfg(payload)
 
     lib = list_sfx_library(search="", offset=0, limit=500)
     target_ids = payload.get("ids")
@@ -1571,32 +1615,78 @@ async def api_suggest_sfx_names(payload: Optional[Dict[str, Any]] = None) -> Dic
         tset = {str(x) for x in target_ids}
         items = [it for it in items if it.get("id") in tset]
     try:
-        suggestions = suggest_sfx_names_ai(api_key=api_key, items=items, model=model)
+        suggestions = suggest_sfx_names_ai(
+            api_key=cfg["api_key"],
+            items=items,
+            model=cfg["model"],
+            provider=cfg["provider"],
+            base_url=cfg["base_url"],
+        )
         return {"ok": True, "suggestions": suggestions}
     except (ValueError, ConnectionError, RuntimeError) as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
+@app.post("/api/sfx-ai/save")
+async def api_save_sfx_ai_settings(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Explicitly save shared AI provider, OpenAI base URL, API key, model, and connection status persistently."""
+    payload = payload or {}
+    cfg = _resolve_ai_cfg(payload)
+    try:
+        base_url = normalize_base_url(cfg["base_url"]) if cfg["provider"] == "freellm" else (cfg["base_url"] or DEFAULT_FREELLM_BASE_URL)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+    updates: Dict[str, Any] = {
+        "provider": cfg["provider"],
+        "base_url": base_url,
+        "model": cfg["model"],
+    }
+    if payload.get("clear_api_key"):
+        updates["api_key"] = ""
+    elif isinstance(payload.get("api_key"), str) and payload["api_key"].strip() not in ("", "__KEEP__"):
+        updates["api_key"] = payload["api_key"].strip()
+    if "connected" in payload:
+        updates["connected"] = bool(payload.get("connected"))
+        if updates["connected"]:
+            updates["last_tested_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    save_global_settings({"ai_sfx": updates})
+    pub = get_public_global_settings()
+    return {
+        "ok": True,
+        "ai_sfx": pub["ai_sfx"],
+        "message": "تم حفظ إعدادات الاتصال والمفتاح بشكل دائم ✓",
+    }
+
+
 @app.post("/api/sfx-ai/test-connection")
 async def api_test_sfx_ai_connection(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Real HTTP connection test for Gemini or local FreeLLM. Never fakes success or wipes saved keys."""
     payload = payload or {}
-    saved_ai = load_global_settings().get("ai_sfx") or {}
-    raw_key = payload.get("api_key")
-    api_key = saved_ai.get("api_key", "") if (raw_key is None or raw_key == "__KEEP__") else str(raw_key).strip()
-    model = str(payload.get("model") or saved_ai.get("model") or "gemini-4-hydrogen").strip()
+    cfg = _resolve_ai_cfg(payload)
     try:
-        res = test_ai_connection(api_key=api_key, model=model)
-        save_global_settings({
-            "ai_sfx": {
-                "api_key": api_key,
+        res = test_ai_connection(
+            api_key=cfg["api_key"],
+            model=cfg["model"],
+            provider=cfg["provider"],
+            base_url=cfg["base_url"],
+        )
+        if payload.get("save_on_success"):
+            save_updates: Dict[str, Any] = {
+                "provider": res["provider"],
+                "base_url": res.get("base_url") or cfg["base_url"] or DEFAULT_FREELLM_BASE_URL,
                 "model": res["model"],
                 "connected": True,
                 "last_tested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
-        })
-        return {**res, "models": FREE_LLM_MODELS}
+            if isinstance(payload.get("api_key"), str) and payload["api_key"].strip() not in ("", "__KEEP__"):
+                save_updates["api_key"] = payload["api_key"].strip()
+            save_global_settings({"ai_sfx": save_updates})
+        return {**res, "models": res.get("models") or (FREE_LLM_MODELS if res["provider"] == "gemini" else [])}
     except (ValueError, ConnectionError, RuntimeError) as exc:
-        save_global_settings({"ai_sfx": {"connected": False}})
+        if payload.get("save_on_success"):
+            save_global_settings({"ai_sfx": {"connected": False}})
         return JSONResponse(status_code=400, content={"ok": False, "connected": False, "error": str(exc)})
 
 
@@ -1636,11 +1726,7 @@ async def api_project_sfx_ai_suggest(project_id: str, payload: Optional[Dict[str
     if audio_dur <= 0 and segments:
         audio_dur = max(float(s.get("end") or 0.0) for s in segments)
 
-    saved_ai = load_global_settings().get("ai_sfx") or {}
-    raw_key = payload.get("api_key")
-    api_key = saved_ai.get("api_key", "") if (raw_key is None or raw_key == "__KEEP__") else str(raw_key).strip()
-    model = str(payload.get("model") or saved_ai.get("model") or "gemini-4-hydrogen").strip()
-
+    cfg = _resolve_ai_cfg(payload)
     curr_plan = load_sfx_plan(project_id)
     req_max = payload.get("max_sfx_pct", curr_plan.get("max_sfx_pct", DEFAULT_MAX_SFX_PCT))
     max_sfx_pct = min(HARD_MAX_SFX_PCT, max(5.0, float(req_max)))
@@ -1648,13 +1734,15 @@ async def api_project_sfx_ai_suggest(project_id: str, payload: Optional[Dict[str
     lib = list_sfx_library(search="", offset=0, limit=500)
     try:
         result = plan_sfx_placements_ai(
-            api_key=api_key,
-            model=model,
+            api_key=cfg["api_key"],
+            model=cfg["model"],
             segments=segments,
             transcript=transcript,
             library_items=lib["items"],
             audio_duration=audio_dur,
             max_sfx_pct=max_sfx_pct,
+            provider=cfg["provider"],
+            base_url=cfg["base_url"],
         )
         return {
             "ok": True,

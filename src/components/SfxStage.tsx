@@ -1078,23 +1078,9 @@ export const SfxStage: React.FC<SfxStageProps> = ({
               />
             </div>
 
-            <div>
-              <label className="block font-semibold mb-1">نموذج اللغة المجاني (Free LLM)</label>
-              <select
-                value={aiSettings.model}
-                onChange={(e) => {
-                  const m = e.target.value === 'gemini-3.1-flash-lite' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
-                  const next: SfxAiSettings = { ...aiSettings, model: m };
-                  setAiSettings(next);
-                  saveSfxAiSettings(next);
-                }}
-                className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg border text-sm sm:text-xs"
-                style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
-              >
-                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (مجاني — متوازن)</option>
-                <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (مجاني — سريع)</option>
-              </select>
-            </div>
+            <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              يتم اختيار أفضل نموذج مجاني متاح تلقائياً والتبديل للأخف عند الضغط بدون تدخل منك.
+            </p>
 
             <div className="flex items-center gap-2 flex-wrap pt-1">
               <button

@@ -27,9 +27,15 @@ export interface SfxPlan {
   placements: SfxPlacement[];
 }
 
+export type AiProvider = 'gemini' | 'freellm';
+
+export const DEFAULT_FREELLM_BASE_URL = 'http://127.0.0.1:31415/v1';
+
 export interface SfxAiSettings {
+  provider?: AiProvider;
+  baseUrl?: string;
   apiKey: string;
-  model: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+  model: string;
   connected: boolean;
 }
 
@@ -194,21 +200,55 @@ export async function getSfxBlobIDB(id: string): Promise<Blob | null> {
 export function loadSfxAiSettings(): SfxAiSettings {
   try {
     const raw = localStorage.getItem(AI_SETTINGS_STORAGE_KEY);
-    if (!raw) return { apiKey: '', model: 'gemini-4-hydrogen', connected: false };
+    if (!raw) {
+      return {
+        provider: 'gemini',
+        baseUrl: DEFAULT_FREELLM_BASE_URL,
+        apiKey: '',
+        model: 'gemini-4-hydrogen',
+        connected: false,
+      };
+    }
     const p = JSON.parse(raw);
+    const provider: AiProvider = p?.provider === 'freellm' ? 'freellm' : 'gemini';
+    const rawKey = typeof p?.apiKey === 'string' && p.apiKey !== '__KEEP__' ? p.apiKey : '';
+    const baseUrl =
+      typeof p?.baseUrl === 'string' && p.baseUrl.trim() ? p.baseUrl.trim() : DEFAULT_FREELLM_BASE_URL;
+    const rawModel = typeof p?.model === 'string' ? p.model.trim() : '';
+    const model =
+      provider === 'freellm'
+        ? rawModel
+        : rawModel === 'gemini-3.1-flash-lite'
+          ? 'gemini-3.1-flash-lite'
+          : 'gemini-4-hydrogen';
     return {
-      apiKey: typeof p.apiKey === 'string' ? p.apiKey : '',
-      model: p.model === 'gemini-3.1-flash-lite' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen',
-      connected: Boolean(p.connected),
+      provider,
+      baseUrl,
+      apiKey: rawKey,
+      model,
+      connected: Boolean(p?.connected),
     };
   } catch {
-    return { apiKey: '', model: 'gemini-4-hydrogen', connected: false };
+    return {
+      provider: 'gemini',
+      baseUrl: DEFAULT_FREELLM_BASE_URL,
+      apiKey: '',
+      model: 'gemini-4-hydrogen',
+      connected: false,
+    };
   }
 }
 
 export function saveSfxAiSettings(settings: SfxAiSettings): void {
   try {
-    localStorage.setItem(AI_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    const normalized: SfxAiSettings = {
+      provider: settings.provider === 'freellm' ? 'freellm' : 'gemini',
+      baseUrl: (settings.baseUrl || DEFAULT_FREELLM_BASE_URL).trim() || DEFAULT_FREELLM_BASE_URL,
+      apiKey: settings.apiKey === '__KEEP__' ? '' : (settings.apiKey || '').trim(),
+      model: (settings.model || '').trim(),
+      connected: Boolean(settings.connected),
+    };
+    localStorage.setItem(AI_SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
   } catch {
     // non-blocking
   }

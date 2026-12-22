@@ -24,6 +24,8 @@ DEFAULT_GLOBAL_SETTINGS: Dict[str, Any] = {
     },
     "defaults": dict(DEFAULT_SETTINGS),
     "ai_sfx": {
+        "provider": "gemini",
+        "base_url": "http://127.0.0.1:31415/v1",
         "api_key": "",
         "model": "gemini-4-hydrogen",
         "connected": False,
@@ -64,6 +66,12 @@ def load_global_settings(settings_file: Optional[Path] = None) -> Dict[str, Any]
     merged_defaults.update(raw.get("defaults") or {})
     merged_ai = dict(DEFAULT_GLOBAL_SETTINGS["ai_sfx"])
     merged_ai.update(raw.get("ai_sfx") or {})
+    if merged_ai.get("provider") not in ("gemini", "freellm"):
+        merged_ai["provider"] = "gemini"
+    if not str(merged_ai.get("base_url") or "").strip():
+        merged_ai["base_url"] = "http://127.0.0.1:31415/v1"
+    if merged_ai.get("api_key") == "__KEEP__":
+        merged_ai["api_key"] = ""
     merged_tools = dict(DEFAULT_GLOBAL_SETTINGS["tools"])
     merged_tools.update(raw.get("tools") or {})
     return {
@@ -98,9 +106,14 @@ def save_global_settings(updates: Dict[str, Any], settings_file: Optional[Path] 
         ai = dict(current["ai_sfx"])
         for k, v in updates["ai_sfx"].items():
             if k == "api_key":
-                if v == "__KEEP__":
+                if v is None or v == "__KEEP__":
                     continue
-                ai["api_key"] = str(v or "").strip()
+                ai["api_key"] = str(v).strip()
+            elif k == "provider":
+                ai["provider"] = "freellm" if str(v or "").strip().lower() == "freellm" else "gemini"
+            elif k == "base_url":
+                cleaned = str(v or "").strip().rstrip("/")
+                ai["base_url"] = cleaned or "http://127.0.0.1:31415/v1"
             elif k == "connected":
                 ai["connected"] = bool(v)
             else:

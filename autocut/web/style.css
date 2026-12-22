@@ -3035,12 +3035,52 @@ input[type="range"]::-webkit-slider-thumb {
   flex-wrap: wrap;
 }
 
-.ms2-caption-texts {
-  flex: 1 1 260px;
+.ms2-caption-split {
+  flex: 1 1 320px;
   min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: center;
+}
+
+.ms2-caption-col {
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  min-height: 36px;
   display: flex;
-  flex-direction: column;
-  gap: 3px;
+  align-items: center;
+}
+
+.ms2-caption-en {
+  text-align: left;
+  justify-content: flex-start;
+}
+
+.ms2-caption-ar {
+  text-align: right;
+  justify-content: flex-start;
+}
+
+.ms2-caption-placeholder {
+  color: var(--text-2);
+  font-weight: 400 !important;
+  font-size: 12.5px !important;
+}
+
+.ms2-provider-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+@media (max-width: 720px) {
+  .ms2-caption-split {
+    grid-template-columns: 1fr;
+  }
 }
 
 .ms2-translate-btn {

@@ -2252,16 +2252,18 @@
 
   function openMotionAiTransitionsModal(initialTab = "ai") {
     let activeTab = initialTab;
+    const savedAi = state.globalSettings?.ai_sfx || {};
+    let draftProvider = savedAi.provider === "freellm" ? "freellm" : "gemini";
+    let draftBaseUrl = savedAi.base_url || "http://127.0.0.1:31415/v1";
+    let draftKeyInput = "";
+    let draftConnected = Boolean(savedAi.connected);
+    let draftTestMsg = null;
+
     const renderModalBody = () => {
       const aiCfg = state.globalSettings?.ai_sfx || {};
-      const aiConnected = Boolean(aiCfg.connected);
-      const apiKeyPlaceholder = aiCfg.has_api_key ? "__KEEP__" : "";
-      const selectedModel = aiCfg.model || "gemini-4-hydrogen";
+      const hasSavedKey = Boolean(aiCfg.has_api_key);
+      const maskedSavedKey = aiCfg.api_key_masked || "";
       const customList = Array.isArray(state.motions.custom_transitions) ? state.motions.custom_transitions : [];
-      const models = [
-        { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen (سريع ومجاني)" },
-        { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite" },
-      ];
 
       openModal(`
         <div class="modal-header">
@@ -2270,7 +2272,7 @@
         </div>
         <div class="ms2-modal-tabs">
           <button type="button" class="ms2-small-btn ${activeTab === "ai" ? "active" : ""}" id="ms2-tab-ai">
-            <span class="sfx-ai-status-dot ${aiConnected ? "online" : "offline"}"></span>
+            <span class="sfx-ai-status-dot ${draftConnected ? "online" : "offline"}"></span>
             اتصال الذكاء الاصطناعي المشترك
           </button>
           <button type="button" class="ms2-small-btn ${activeTab === "transitions" ? "active" : ""}" id="ms2-tab-tr">
@@ -2281,23 +2283,52 @@
         ${activeTab === "ai" ? `
           <div style="display:flex;flex-direction:column;gap:10px">
             <div class="field-hint" style="margin:0">
-              نفس مفتاح الـ API الواحد يخدم الأداة كلها (ترجمة استوديو الحركات + المؤثرات الصوتية).
-              <strong style="margin-inline-start:6px;color:${aiConnected ? "var(--success)" : "var(--text-2)"}">${aiConnected ? "متصل وجاهز ✓" : "غير متصل بعد"}</strong>
+              اتصال واحد فقط يخدم الأداة كلها (الترجمة في استوديو الحركات + المدخلات + المؤثرات الصوتية).
+              <strong style="margin-inline-start:6px;color:${draftConnected ? "var(--success)" : "var(--text-2)"}">${draftConnected ? "متصل وجاهز ✓" : "غير متصل بعد"}</strong>
             </div>
+
+            <div class="ms2-provider-switch">
+              <button type="button" class="ms2-small-btn ${draftProvider === "gemini" ? "active" : ""}" id="ms2-prov-gemini">Google AI Studio</button>
+              <button type="button" class="ms2-small-btn ${draftProvider === "freellm" ? "active" : ""}" id="ms2-prov-freellm">FreeLLM (محلي)</button>
+            </div>
+
             <div>
-              <label class="field-label">مفتاح Gemini API المشترك</label>
-              <input type="password" class="input" id="ms2-ai-key-input" value="${esc(apiKeyPlaceholder)}" placeholder="أدخل مفتاح Gemini API..." autocomplete="off" />
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
+                <label class="field-label" style="margin:0">${draftProvider === "freellm" ? "مفتاح API (اختياري لـ FreeLLM)" : "مفتاح Google AI Studio API"}</label>
+                ${hasSavedKey ? `<span class="badge badge-ok" style="font-size:11px;direction:ltr">محفوظ: ${esc(maskedSavedKey || "••••")}</span>` : `<span class="field-hint" style="margin:0;font-size:11px">لا يوجد مفتاح محفوظ</span>`}
+              </div>
+              <input
+                type="password"
+                class="input mono"
+                dir="ltr"
+                id="ms2-ai-key-input"
+                value="${esc(draftKeyInput)}"
+                placeholder="${hasSavedKey ? "اتركه فارغاً للإبقاء على المفتاح المحفوظ، أو الصق مفتاحاً جديداً" : (draftProvider === "freellm" ? "اختياري إذا كان السيرفر المحلي بدون مفتاح" : "AIza...")}"
+                autocomplete="new-password"
+              />
             </div>
-            <div>
-              <label class="field-label">النموذج</label>
-              <select class="select" id="ms2-ai-model-select">
-                ${models.map((m) => `<option value="${esc(m.id)}" ${m.id === selectedModel ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
-              </select>
+
+            ${draftProvider === "freellm" ? `
+              <div>
+                <label class="field-label">OpenAI Base URL</label>
+                <input type="url" class="input mono" dir="ltr" id="ms2-ai-base-url" value="${esc(draftBaseUrl)}" placeholder="http://127.0.0.1:31415/v1" autocomplete="off" />
+              </div>
+            ` : `
+              <div class="field-hint" style="margin:0;font-size:11.5px">
+                يتم اختيار أفضل نموذج مجاني متاح تلقائياً والتبديل للأخف عند الضغط بدون تدخل منك.
+              </div>
+            `}
+
+            ${draftTestMsg ? `
+              <div class="alert ${draftTestMsg.ok ? "alert-success" : "alert-error"}" style="padding:8px 12px;font-size:12.5px">
+                ${esc(draftTestMsg.text)}
+              </div>
+            ` : `<div id="ms2-ai-test-msg" class="field-hint" style="margin:0"></div>`}
+
+            <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+              <button type="button" class="btn btn-sm" id="ms2-ai-test-btn">اختبار الاتصال</button>
+              <button type="button" class="btn btn-sm btn-primary" id="ms2-ai-save-btn">حفظ الاتصال</button>
             </div>
-            <div style="display:flex;gap:8px;justify-content:flex-end">
-              <button type="button" class="btn btn-sm btn-primary" id="ms2-ai-save-test">اختبار اتصال وحفظ</button>
-            </div>
-            <div id="ms2-ai-test-msg" class="field-hint"></div>
           </div>
         ` : `
           <div style="display:flex;flex-direction:column;gap:10px">
@@ -2334,42 +2365,102 @@
       document.getElementById("ms2-tab-ai")?.addEventListener("click", () => { activeTab = "ai"; renderModalBody(); });
       document.getElementById("ms2-tab-tr")?.addEventListener("click", () => { activeTab = "transitions"; renderModalBody(); });
 
-      const saveTestBtn = document.getElementById("ms2-ai-save-test");
-      if (saveTestBtn) {
-        saveTestBtn.onclick = async () => {
-          const msgEl = document.getElementById("ms2-ai-test-msg");
-          const keyVal = document.getElementById("ms2-ai-key-input")?.value ?? "";
-          const modelVal = document.getElementById("ms2-ai-model-select")?.value ?? "gemini-4-hydrogen";
-          saveTestBtn.disabled = true;
-          if (msgEl) msgEl.textContent = "جاري اختبار الاتصال...";
+      const syncDraftFromDom = () => {
+        const keyEl = document.getElementById("ms2-ai-key-input");
+        if (keyEl) draftKeyInput = keyEl.value;
+        const baseEl = document.getElementById("ms2-ai-base-url");
+        if (baseEl) draftBaseUrl = baseEl.value.trim();
+      };
+
+      document.getElementById("ms2-prov-gemini")?.addEventListener("click", () => {
+        syncDraftFromDom();
+        draftProvider = "gemini";
+        draftTestMsg = null;
+        renderModalBody();
+      });
+      document.getElementById("ms2-prov-freellm")?.addEventListener("click", () => {
+        syncDraftFromDom();
+        draftProvider = "freellm";
+        if (!draftBaseUrl) draftBaseUrl = "http://127.0.0.1:31415/v1";
+        draftTestMsg = null;
+        renderModalBody();
+      });
+      document.getElementById("ms2-ai-key-input")?.addEventListener("input", (ev) => { draftKeyInput = ev.target.value; });
+      document.getElementById("ms2-ai-base-url")?.addEventListener("input", (ev) => { draftBaseUrl = ev.target.value; });
+
+      const testBtn = document.getElementById("ms2-ai-test-btn");
+      if (testBtn) {
+        testBtn.onclick = async () => {
+          syncDraftFromDom();
+          testBtn.disabled = true;
+          testBtn.textContent = "جاري الاختبار...";
           try {
             const res = await fetch("/api/sfx-ai/test-connection", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ api_key: keyVal, model: modelVal }),
+              body: JSON.stringify({
+                provider: draftProvider,
+                base_url: draftBaseUrl || "http://127.0.0.1:31415/v1",
+                api_key: draftKeyInput.trim() || "__KEEP__",
+                save_on_success: false,
+              }),
             });
             const data = await res.json().catch(() => null);
-            if (!state.globalSettings) state.globalSettings = {};
             if (res.ok && data?.ok) {
-              state.globalSettings.ai_sfx = {
-                ...(state.globalSettings.ai_sfx || {}),
-                has_api_key: true,
-                model: data.model || modelVal,
-                connected: true,
-              };
-              if (msgEl) msgEl.textContent = "تم الاتصال والحفظ بنجاح ✓";
-              toast("تم ربط مفتاح الـ AI المشترك للأداة كلها ✓", "success");
-              render();
-              renderModalBody();
+              draftConnected = true;
+              if (data.base_url) draftBaseUrl = data.base_url;
+              draftTestMsg = { ok: true, text: data.message || "نجح اختبار الاتصال الحقيقي ✓ — اضغط «حفظ الاتصال» لتثبيته." };
             } else {
-              state.globalSettings.ai_sfx = { ...(state.globalSettings.ai_sfx || {}), connected: false };
-              if (msgEl) msgEl.textContent = data?.error || "فشل اختبار الاتصال.";
-              render();
+              draftConnected = false;
+              draftTestMsg = { ok: false, text: data?.error || "فشل اختبار الاتصال." };
             }
           } catch {
-            if (msgEl) msgEl.textContent = "تعذر الاتصال بالخادم.";
+            draftConnected = false;
+            draftTestMsg = { ok: false, text: "تعذر الاتصال بالخادم المحلي لاختبار الربط." };
           } finally {
-            saveTestBtn.disabled = false;
+            renderModalBody();
+          }
+        };
+      }
+
+      const saveBtn = document.getElementById("ms2-ai-save-btn");
+      if (saveBtn) {
+        saveBtn.onclick = async () => {
+          syncDraftFromDom();
+          saveBtn.disabled = true;
+          saveBtn.textContent = "جاري الحفظ...";
+          try {
+            const res = await fetch("/api/sfx-ai/save", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                provider: draftProvider,
+                base_url: draftBaseUrl || "http://127.0.0.1:31415/v1",
+                api_key: draftKeyInput.trim() || "__KEEP__",
+                connected: draftConnected,
+              }),
+            });
+            const data = await res.json().catch(() => null);
+            if (!res.ok || !data?.ok) {
+              draftTestMsg = { ok: false, text: data?.error || "تعذر حفظ الإعدادات." };
+              renderModalBody();
+              return;
+            }
+            if (!state.globalSettings) state.globalSettings = {};
+            state.globalSettings.ai_sfx = data.ai_sfx || {
+              provider: draftProvider,
+              base_url: draftBaseUrl,
+              connected: draftConnected,
+              has_api_key: Boolean(draftKeyInput.trim() || aiCfg.has_api_key),
+            };
+            draftKeyInput = "";
+            draftTestMsg = { ok: true, text: "تم حفظ الاتصال والمفتاح بشكل دائم ✓" };
+            toast("تم حفظ إعدادات الـ AI المشتركة بشكل دائم ✓", "success");
+            render();
+            renderModalBody();
+          } catch {
+            draftTestMsg = { ok: false, text: "تعذر حفظ الإعدادات حالياً." };
+            renderModalBody();
           }
         };
       }
@@ -2426,7 +2517,7 @@
       const res = await fetch(`/api/projects/${encodeURIComponent(p.id)}/translate-scenes`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
+        body: JSON.stringify(p.raw_text ? { raw_text: p.raw_text } : {}),
       });
       const data = await res.json().catch(() => null);
       if (data?.scene_translations?.items) {
@@ -2919,14 +3010,18 @@
             </aside>
           </div>
 
-          <div class="ms2-caption-bar" id="motion-scene-caption">
-            <div class="ms2-caption-texts">
-              ${capLines.origLine ? `<div class="motion-caption-orig" dir="auto">${esc(capLines.origLine)}</div>` : `<div class="motion-caption-orig" style="color:var(--text-2)">لا يوجد نص لهذا المشهد</div>`}
-              ${capLines.arLine ? `<div class="motion-caption-ar" dir="rtl">${esc(capLines.arLine)}</div>` : ""}
-            </div>
+          <div class="ms2-caption-bar" id="motion-scene-caption" dir="ltr">
             <button type="button" class="ms2-translate-btn" id="btn-ms2-translate" ${state.sceneTranslationsLoading ? "disabled" : ""}>
               ${state.sceneTranslationsLoading ? "جاري الترجمة..." : "ترجمة تلقائية بالـ AI"}
             </button>
+            <div class="ms2-caption-split">
+              <div class="ms2-caption-col ms2-caption-en" dir="ltr">
+                ${capLines.origLine ? `<div class="motion-caption-orig">${esc(capLines.origLine)}</div>` : `<div class="motion-caption-orig" style="color:var(--text-2)">No source text</div>`}
+              </div>
+              <div class="ms2-caption-col ms2-caption-ar" dir="rtl">
+                ${capLines.arLine ? `<div class="motion-caption-ar">${esc(capLines.arLine)}</div>` : `<div class="motion-caption-ar ms2-caption-placeholder">الترجمة العربية تظهر هنا...</div>`}
+              </div>
+            </div>
           </div>
         ` : ""}
 
@@ -3687,7 +3782,10 @@
       { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite (مجاني — سريع)" },
     ];
     const selectedModel = aiCfg.model || "gemini-4-hydrogen";
-    const apiKeyPlaceholder = aiCfg.has_api_key ? "__KEEP__" : "";
+    const aiProvider = aiCfg.provider === "freellm" ? "freellm" : "gemini";
+    const aiBaseUrl = aiCfg.base_url || "http://127.0.0.1:31415/v1";
+    const hasSavedAiKey = Boolean(aiCfg.has_api_key);
+    const maskedSavedAiKey = aiCfg.api_key_masked || "";
     const aiConnected = Boolean(state.sfxAiTestResult?.connected ?? aiCfg.connected);
 
     const canvasPxWidth = Math.max(760, Math.round(totalDur * 46));
@@ -3908,20 +4006,33 @@
             </div>
 
             <div style="display:flex;flex-direction:column;gap:10px">
-              <div>
-                <label class="field-label">مفتاح API (يُحفظ بأمان على جهازك)</label>
-                <input type="password" class="input" id="sfx-ai-key-input" value="${esc(apiKeyPlaceholder)}" placeholder="أدخل مفتاح Gemini API المجاني..." autocomplete="off" />
+              <div class="ms2-provider-switch">
+                <button type="button" class="ms2-small-btn ${aiProvider === "gemini" ? "active" : ""}" id="btn-sfx-prov-gemini">Google AI Studio</button>
+                <button type="button" class="ms2-small-btn ${aiProvider === "freellm" ? "active" : ""}" id="btn-sfx-prov-freellm">FreeLLM (محلي)</button>
               </div>
 
               <div>
-                <label class="field-label">نموذج اللغة المجاني (Free LLM)</label>
-                <select class="select" id="sfx-ai-model-select">
-                  ${aiModels.map((m) => `<option value="${esc(m.id)}" ${m.id === selectedModel ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
-                </select>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
+                  <label class="field-label" style="margin:0">${aiProvider === "freellm" ? "مفتاح API (اختياري لـ FreeLLM)" : "مفتاح Google AI Studio API"}</label>
+                  ${hasSavedAiKey ? `<span class="badge badge-ok" style="font-size:11px;direction:ltr">محفوظ: ${esc(maskedSavedAiKey || "••••")}</span>` : `<span class="field-hint" style="margin:0;font-size:11px">لا يوجد مفتاح محفوظ</span>`}
+                </div>
+                <input type="password" class="input mono" dir="ltr" id="sfx-ai-key-input" value="" placeholder="${hasSavedAiKey ? "اتركه فارغاً للإبقاء على المفتاح المحفوظ" : (aiProvider === "freellm" ? "اختياري للسيرفر المحلي" : "AIza...")}" autocomplete="new-password" />
               </div>
+
+              ${aiProvider === "freellm" ? `
+                <div>
+                  <label class="field-label">OpenAI Base URL</label>
+                  <input type="url" class="input mono" dir="ltr" id="sfx-ai-base-url" value="${esc(aiBaseUrl)}" placeholder="http://127.0.0.1:31415/v1" autocomplete="off" />
+                </div>
+              ` : `
+                <div class="field-hint" style="margin:0;font-size:11.5px">
+                  يتم اختيار أفضل نموذج مجاني متاح تلقائياً والتبديل للأخف عند الضغط.
+                </div>
+              `}
 
               <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <button class="btn btn-sm" id="btn-sfx-ai-save-test">اختبار اتصال وحفظ</button>
+                <button class="btn btn-sm" id="btn-sfx-ai-test">اختبار الاتصال</button>
+                <button class="btn btn-sm" id="btn-sfx-ai-save">حفظ الاتصال</button>
                 <button class="btn btn-sm btn-primary" id="btn-sfx-ai-plan" ${state.sfxAiLoading ? "disabled" : ""}>
                   ${state.sfxAiLoading ? "جاري التحليل والتوزيع..." : "🤖 توزيع المؤثرات بالـ AI"}
                 </button>
@@ -4240,16 +4351,36 @@
       };
     });
 
+    // Provider toggle in SFX card
+    const switchSfxProvider = async (nextProv) => {
+      try {
+        const res = await apiJson("/api/sfx-ai/save", "POST", {
+          provider: nextProv,
+          base_url: document.getElementById("sfx-ai-base-url")?.value.trim() || aiBaseUrl,
+          api_key: "__KEEP__",
+        });
+        if (!state.globalSettings) state.globalSettings = {};
+        state.globalSettings.ai_sfx = res.ai_sfx;
+        state.sfxAiTestResult = null;
+        renderSfx(outlet);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
+    document.getElementById("btn-sfx-prov-gemini")?.addEventListener("click", () => switchSfxProvider("gemini"));
+    document.getElementById("btn-sfx-prov-freellm")?.addEventListener("click", () => switchSfxProvider("freellm"));
+
     // AI Suggest Names
     document.getElementById("btn-sfx-ai-rename").onclick = async () => {
       const keyVal = document.getElementById("sfx-ai-key-input").value.trim();
-      const modelVal = document.getElementById("sfx-ai-model-select").value;
+      const baseVal = document.getElementById("sfx-ai-base-url")?.value.trim() || aiBaseUrl;
       state.sfxAiLoading = true;
       renderSfx(outlet);
       try {
         const res = await apiJson("/api/sfx-library/suggest-names", "POST", {
+          provider: aiProvider,
+          base_url: baseVal,
           api_key: keyVal || "__KEEP__",
-          model: modelVal,
           ids: state.sfxLibrary.map((x) => x.id),
         });
         const sugg = res.suggestions || {};
@@ -4268,20 +4399,18 @@
       }
     };
 
-    // AI Test Connection & Save Key Locally
-    document.getElementById("btn-sfx-ai-save-test").onclick = async () => {
+    // Real AI Connection Test (separate from Save)
+    document.getElementById("btn-sfx-ai-test").onclick = async () => {
       const keyVal = document.getElementById("sfx-ai-key-input").value.trim();
-      const modelVal = document.getElementById("sfx-ai-model-select").value;
+      const baseVal = document.getElementById("sfx-ai-base-url")?.value.trim() || aiBaseUrl;
       try {
-        await apiJson("/api/settings/global", "PUT", {
-          ai_sfx: { api_key: keyVal || "__KEEP__", model: modelVal },
-        });
         const res = await apiJson("/api/sfx-ai/test-connection", "POST", {
+          provider: aiProvider,
+          base_url: baseVal,
           api_key: keyVal || "__KEEP__",
-          model: modelVal,
+          save_on_success: false,
         });
         state.sfxAiTestResult = res;
-        state.globalSettings = await api("/api/settings/global");
         toast(res.message || "تم الاتصال بنجاح ✓", "success");
       } catch (err) {
         state.sfxAiTestResult = { ok: false, connected: false, error: err.message };
@@ -4290,17 +4419,39 @@
       renderSfx(outlet);
     };
 
+    // Explicit Persistent Save
+    document.getElementById("btn-sfx-ai-save").onclick = async () => {
+      const keyVal = document.getElementById("sfx-ai-key-input").value.trim();
+      const baseVal = document.getElementById("sfx-ai-base-url")?.value.trim() || aiBaseUrl;
+      try {
+        const res = await apiJson("/api/sfx-ai/save", "POST", {
+          provider: aiProvider,
+          base_url: baseVal,
+          api_key: keyVal || "__KEEP__",
+          connected: Boolean(state.sfxAiTestResult?.connected ?? aiCfg.connected),
+        });
+        if (!state.globalSettings) state.globalSettings = {};
+        state.globalSettings.ai_sfx = res.ai_sfx;
+        state.sfxAiTestResult = { ok: true, connected: Boolean(res.ai_sfx?.connected), message: res.message || "تم الحفظ بشكل دائم ✓" };
+        toast(res.message || "تم حفظ الاتصال والمفتاح بشكل دائم ✓", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+      renderSfx(outlet);
+    };
+
     // AI Auto-Place SFX (with graceful warnings if AI outputs unknown names/times)
     document.getElementById("btn-sfx-ai-plan").onclick = async () => {
       const keyVal = document.getElementById("sfx-ai-key-input").value.trim();
-      const modelVal = document.getElementById("sfx-ai-model-select").value;
+      const baseVal = document.getElementById("sfx-ai-base-url")?.value.trim() || aiBaseUrl;
       state.sfxAiLoading = true;
       state.sfxAiWarnings = [];
       renderSfx(outlet);
       try {
         const res = await apiJson(`/api/projects/${p.id}/sfx-ai-suggest`, "POST", {
+          provider: aiProvider,
+          base_url: baseVal,
           api_key: keyVal || "__KEEP__",
-          model: modelVal,
           max_sfx_pct: maxCapPct,
         });
         plan.placements = res.placements || [];

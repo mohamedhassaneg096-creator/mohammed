@@ -36,6 +36,7 @@ import { loadWorkspaceIDB, saveWorkspaceIDB } from './utils/idbStorage';
 import { computeSfxGainLinear } from './utils/sfxAudioEngine';
 import {
   clampSfxPlan,
+  DEFAULT_FREELLM_BASE_URL,
   defaultSfxPlan,
   getSfxBlobIDB,
   loadSfxAiSettings,
@@ -298,6 +299,7 @@ export default function App() {
   const [showMotionSettingsModal, setShowMotionSettingsModal] = useState(false);
   const [motionSettingsTab, setMotionSettingsTab] = useState<'ai' | 'transitions'>('ai');
   const [sharedAiCfg, setSharedAiCfg] = useState<SfxAiSettings>(() => loadSfxAiSettings());
+  const [aiDraftKey, setAiDraftKey] = useState('');
   const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [aiTesting, setAiTesting] = useState(false);
   const [newTrLabel, setNewTrLabel] = useState('');
@@ -517,6 +519,8 @@ export default function App() {
     try {
       const aiCfg = loadSfxAiSettings();
       const res = await translateWholeScriptAi({
+        provider: aiCfg.provider || 'gemini',
+        baseUrl: aiCfg.baseUrl || DEFAULT_FREELLM_BASE_URL,
         apiKey: aiCfg.apiKey || undefined,
         model: aiCfg.model || undefined,
         scenes: needAi,
@@ -532,13 +536,23 @@ export default function App() {
       let translatedCount = 0;
       for (const item of needAi) {
         const tr = res.translations[String(item.id)];
-        const ar = (tr?.ar || item.text).trim();
-        nextEntries[item.id] = {
-          source: item.text,
-          ar,
-          en: item.text,
-        };
-        translatedCount += 1;
+        const ar = (tr?.ar || '').trim();
+        if (ar && /[\u0600-\u06FF]/.test(ar)) {
+          nextEntries[item.id] = {
+            source: item.text,
+            ar,
+            en: item.text,
+          };
+          translatedCount += 1;
+        }
+      }
+
+      if (translatedCount === 0) {
+        setTranslationMsg({
+          ok: false,
+          text: 'لم يُرجِع مزود الذكاء الاصطناعي ترجمة عربية فعلية. جرّب نموذجاً آخر أو تأكد من الاتصال.',
+        });
+        return;
       }
 
       setSceneTranslations(nextEntries);
@@ -2606,27 +2620,10 @@ export default function App() {
                 return (
                   <div
                     data-testid="motion-scene-caption"
+                    dir="ltr"
                     className="rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
                     style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
                   >
-                    <div className="flex-1 min-w-[220px] space-y-0.5">
-                      <div className="text-sm font-medium leading-relaxed" dir="auto">
-                        {origText || 'لا يوجد نص لهذا المشهد'}
-                      </div>
-                      {arText && (
-                        <div className="text-base font-bold leading-relaxed" style={{ color: 'var(--text-muted)' }} dir="rtl">
-                          {arText}
-                        </div>
-                      )}
-                      {translationMsg && (
-                        <div
-                          className="text-[11px] font-semibold"
-                          style={{ color: translationMsg.ok ? 'var(--success-text)' : 'var(--warning-text)' }}
-                        >
-                          {translationMsg.text}
-                        </div>
-                      )}
-                    </div>
                     <button
                       type="button"
                       disabled={translatingScenes}
@@ -2640,6 +2637,41 @@ export default function App() {
                     >
                       {translatingScenes ? 'جاري الترجمة...' : 'ترجمة تلقائية بالـ AI'}
                     </button>
+                    <div className="flex-1 min-w-[260px] grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
+                      <div
+                        className="rounded-lg border px-3 py-1.5 min-h-[36px] flex items-center text-left"
+                        style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                        dir="ltr"
+                      >
+                        <div className="text-sm font-medium leading-relaxed">
+                          {origText || <span style={{ color: 'var(--text-muted)' }}>No source text</span>}
+                        </div>
+                      </div>
+                      <div
+                        className="rounded-lg border px-3 py-1.5 min-h-[36px] flex items-center text-right"
+                        style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                        dir="rtl"
+                      >
+                        {arText ? (
+                          <div className="text-base font-bold leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+                            {arText}
+                          </div>
+                        ) : (
+                          <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                            الترجمة العربية تظهر هنا...
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    {translationMsg && (
+                      <div
+                        dir="rtl"
+                        className="w-full text-[11px] font-semibold text-right"
+                        style={{ color: translationMsg.ok ? 'var(--success-text)' : 'var(--warning-text)' }}
+                      >
+                        {translationMsg.text}
+                      </div>
+                    )}
                   </div>
                 );
               })()}
@@ -3002,95 +3034,188 @@ export default function App() {
               </button>
             </div>
 
-            {motionSettingsTab === 'ai' ? (
-              <div className="space-y-3">
-                <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                  مفتاح واحد فقط يخدم الأداة كلها (الترجمة في استوديو الحركات + المؤثرات الصوتية).{' '}
-                  <strong style={{ color: sharedAiCfg.connected ? 'var(--success-text)' : 'var(--text-muted)' }}>
-                    {sharedAiCfg.connected ? 'متصل وجاهز ✓' : 'غير متصل بعد'}
-                  </strong>
-                </p>
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold">مفتاح Gemini API المشترك</label>
-                  <input
-                    type="password"
-                    value={sharedAiCfg.apiKey}
-                    onChange={(e) => {
-                      const next = { ...sharedAiCfg, apiKey: e.target.value };
-                      setSharedAiCfg(next);
-                      saveSfxAiSettings(next);
-                    }}
-                    placeholder="أدخل مفتاح Gemini API..."
-                    autoComplete="off"
-                    className="w-full h-9 px-3 rounded-lg border text-xs"
-                    style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold">النموذج</label>
-                  <select
-                    value={sharedAiCfg.model}
-                    onChange={(e) => {
-                      const next: SfxAiSettings = {
-                        ...sharedAiCfg,
-                        model: e.target.value === 'gemini-3.1-flash-lite' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen',
-                      };
-                      setSharedAiCfg(next);
-                      saveSfxAiSettings(next);
-                    }}
-                    className="w-full h-9 px-2.5 rounded-lg border text-xs"
-                    style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-                  >
-                    <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (سريع ومجاني)</option>
-                    <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite</option>
-                  </select>
-                </div>
-                {aiTestMsg && (
-                  <div
-                    className="text-xs font-semibold"
-                    style={{ color: aiTestMsg.ok ? 'var(--success-text)' : 'var(--warning-text)' }}
-                  >
-                    {aiTestMsg.text}
+            {motionSettingsTab === 'ai' ? (() => {
+              const activeProvider = sharedAiCfg.provider === 'freellm' ? 'freellm' : 'gemini';
+              const savedKey = sharedAiCfg.apiKey || '';
+              const maskedSaved = savedKey
+                ? savedKey.length <= 8
+                  ? '••••••••'
+                  : `••••••••${savedKey.slice(-4)}`
+                : '';
+              const effectiveKey = aiDraftKey.trim() || savedKey;
+
+              return (
+                <div className="space-y-3">
+                  <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                    اتصال واحد فقط يخدم الأداة كلها (الترجمة في استوديو الحركات + المدخلات + المؤثرات الصوتية).{' '}
+                    <strong style={{ color: sharedAiCfg.connected ? 'var(--success-text)' : 'var(--text-muted)' }}>
+                      {sharedAiCfg.connected ? 'متصل وجاهز ✓' : 'غير متصل بعد'}
+                    </strong>
+                  </p>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSharedAiCfg((prev) => ({
+                          ...prev,
+                          provider: 'gemini',
+                          model: prev.model === 'gemini-3.1-flash-lite' ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen',
+                        }));
+                        setAiTestMsg(null);
+                      }}
+                      className="h-8 rounded-lg border text-xs font-semibold cursor-pointer"
+                      style={{
+                        background: activeProvider === 'gemini' ? 'rgba(108,155,255,0.16)' : 'var(--bg-app)',
+                        borderColor: activeProvider === 'gemini' ? 'var(--accent)' : 'var(--border)',
+                      }}
+                    >
+                      Google AI Studio
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSharedAiCfg((prev) => ({
+                          ...prev,
+                          provider: 'freellm',
+                          baseUrl: prev.baseUrl || DEFAULT_FREELLM_BASE_URL,
+                          model: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'].includes(prev.model) ? '' : prev.model,
+                        }));
+                        setAiTestMsg(null);
+                      }}
+                      className="h-8 rounded-lg border text-xs font-semibold cursor-pointer"
+                      style={{
+                        background: activeProvider === 'freellm' ? 'rgba(108,155,255,0.16)' : 'var(--bg-app)',
+                        borderColor: activeProvider === 'freellm' ? 'var(--accent)' : 'var(--border)',
+                      }}
+                    >
+                      FreeLLM (محلي)
+                    </button>
                   </div>
-                )}
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    disabled={aiTesting}
-                    onClick={async () => {
-                      setAiTesting(true);
-                      setAiTestMsg(null);
-                      try {
-                        saveSfxAiSettings(sharedAiCfg);
-                        const res = await testAiConnectionWithFallback({
-                          apiKey: sharedAiCfg.apiKey,
-                          model: sharedAiCfg.model,
-                        });
-                        if (res.ok) {
-                          const next = { ...sharedAiCfg, connected: true };
-                          setSharedAiCfg(next);
-                          saveSfxAiSettings(next);
-                          setAiTestMsg({ ok: true, text: 'تم الاتصال والحفظ للأداة كلها بنجاح ✓' });
-                        } else {
-                          const next = { ...sharedAiCfg, connected: false };
-                          setSharedAiCfg(next);
-                          saveSfxAiSettings(next);
-                          setAiTestMsg({ ok: false, text: res.error || 'فشل اختبار الاتصال.' });
-                        }
-                      } catch {
-                        setAiTestMsg({ ok: false, text: 'تعذر اختبار الاتصال.' });
-                      } finally {
-                        setAiTesting(false);
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-semibold">
+                        {activeProvider === 'freellm' ? 'مفتاح API (اختياري لـ FreeLLM)' : 'مفتاح Google AI Studio API'}
+                      </label>
+                      {maskedSaved ? (
+                        <span className="text-[11px] font-mono px-2 py-0.5 rounded-md border" dir="ltr" style={{ borderColor: 'var(--success-text)', color: 'var(--success-text)' }}>
+                          محفوظ: {maskedSaved}
+                        </span>
+                      ) : (
+                        <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>لا يوجد مفتاح محفوظ</span>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      dir="ltr"
+                      value={aiDraftKey}
+                      onChange={(e) => setAiDraftKey(e.target.value)}
+                      placeholder={
+                        maskedSaved
+                          ? 'اتركه فارغاً للإبقاء على المفتاح المحفوظ، أو الصق مفتاحاً جديداً'
+                          : activeProvider === 'freellm'
+                            ? 'اختياري إذا كان السيرفر المحلي بدون مفتاح'
+                            : 'AIza...'
                       }
-                    }}
-                    className="h-9 px-4 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-50"
-                    style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
-                  >
-                    {aiTesting ? 'جاري الاختبار...' : 'اختبار اتصال وحفظ'}
-                  </button>
+                      autoComplete="new-password"
+                      className="w-full h-9 px-3 rounded-lg border text-xs font-mono"
+                      style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                    />
+                  </div>
+
+                  {activeProvider === 'freellm' ? (
+                    <div className="space-y-1">
+                      <label className="text-xs font-semibold">OpenAI Base URL</label>
+                      <input
+                        type="url"
+                        dir="ltr"
+                        value={sharedAiCfg.baseUrl || DEFAULT_FREELLM_BASE_URL}
+                        onChange={(e) => setSharedAiCfg((prev) => ({ ...prev, baseUrl: e.target.value }))}
+                        placeholder={DEFAULT_FREELLM_BASE_URL}
+                        autoComplete="off"
+                        className="w-full h-9 px-3 rounded-lg border text-xs font-mono"
+                        style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                      />
+                    </div>
+                  ) : (
+                    <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                      يتم اختيار أفضل نموذج مجاني متاح تلقائياً والتبديل للأخف عند الضغط بدون تدخل منك.
+                    </p>
+                  )}
+
+                  {aiTestMsg && (
+                    <div
+                      className="text-xs font-semibold"
+                      style={{ color: aiTestMsg.ok ? 'var(--success-text)' : 'var(--warning-text)' }}
+                    >
+                      {aiTestMsg.text}
+                    </div>
+                  )}
+
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={aiTesting}
+                      onClick={async () => {
+                        setAiTesting(true);
+                        setAiTestMsg(null);
+                        try {
+                          const res = await testAiConnectionWithFallback({
+                            provider: activeProvider,
+                            baseUrl: sharedAiCfg.baseUrl || DEFAULT_FREELLM_BASE_URL,
+                            apiKey: effectiveKey,
+                          });
+                          if (res.ok) {
+                            setSharedAiCfg((prev) => ({
+                              ...prev,
+                              connected: true,
+                              baseUrl: res.resolvedBaseUrl || prev.baseUrl,
+                            }));
+                            setAiTestMsg({
+                              ok: true,
+                              text: `${res.message || 'تم الاتصال بنجاح ✓'} — اضغط «حفظ الاتصال» لتثبيته.`,
+                            });
+                          } else {
+                            setSharedAiCfg((prev) => ({ ...prev, connected: false }));
+                            setAiTestMsg({ ok: false, text: res.error || 'فشل اختبار الاتصال.' });
+                          }
+                        } catch {
+                          setSharedAiCfg((prev) => ({ ...prev, connected: false }));
+                          setAiTestMsg({ ok: false, text: 'تعذر اختبار الاتصال.' });
+                        } finally {
+                          setAiTesting(false);
+                        }
+                      }}
+                      className="h-9 px-3.5 rounded-lg border text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                    >
+                      {aiTesting ? 'جاري الاختبار...' : 'اختبار الاتصال'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const savedNext: SfxAiSettings = {
+                          provider: activeProvider,
+                          baseUrl: (sharedAiCfg.baseUrl || DEFAULT_FREELLM_BASE_URL).trim() || DEFAULT_FREELLM_BASE_URL,
+                          apiKey: effectiveKey,
+                          model: '',
+                          connected: Boolean(sharedAiCfg.connected),
+                        };
+                        saveSfxAiSettings(savedNext);
+                        setSharedAiCfg(savedNext);
+                        setAiDraftKey('');
+                        setAiTestMsg({ ok: true, text: 'تم حفظ الاتصال والمفتاح بشكل دائم ✓' });
+                      }}
+                      className="h-9 px-4 rounded-lg text-xs font-bold cursor-pointer"
+                      style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+                    >
+                      حفظ الاتصال
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ) : (
+              );
+            })() : (
               <div className="space-y-3">
                 <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
                   أضف انتقال FFmpeg <span className="font-mono">xfade</span> بالاسم أو بمعادلة <span className="font-mono">expr</span> وسيظهر فوراً في قائمة الانتقالات.
