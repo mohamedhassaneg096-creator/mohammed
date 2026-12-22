@@ -92,11 +92,13 @@ from .updater import (
     UpdaterError,
     check_github_version_only,
     plan_github_update,
+    discard_staged_update,
+    get_ready_staged_update,
     stage_github_update,
     stage_local_update,
     test_github_connection,
 )
-from .updater_helper import list_backups
+from .updater_helper import apply_staged_update, is_frontend_only_plan, list_backups
 from .workspace_helpers import apply_quick_folder, create_demo_project, find_companion_files
 
 WEB_DIR = BASE_DIR / "web"
@@ -105,6 +107,19 @@ WEB_DIR = BASE_DIR / "web"
 bind_discovered_tools(save=False, probe_versions=False)
 
 app = FastAPI(title="AutoCut Local Server", docs_url=None, redoc_url=None)
+SERVER_BOOT_ID = uuid.uuid4().hex[:12]
+
+
+@app.middleware("http")
+async def disable_shell_cache_middleware(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path or "/"
+    if path in ("/", "/index.html", "/app.js", "/style.css", "/sw.js", "/manifest.json") or path.endswith((".html", ".js", ".css")):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
+
 
 # Background job registry
 _JOBS: Dict[str, Dict[str, Any]] = {}
@@ -232,8 +247,9 @@ def _update_job(job_id: str, **updates: Any) -> None:
 @app.get("/api/health")
 def api_health() -> Dict[str, Any]:
     data = check_binaries()
-    last_res = _read_json(BASE_DIR / "staging" / "last_update_result.json")
-    data["last_update_result"] = last_res
+    data["boot_id"] = SERVER_BOOT_ID
+    data["last_update_result"] = _read_json(BASE_DIR / "staging" / "last_update_result.json")
+    data["staged_update"] = get_ready_staged_update()
     return data
 
 
@@ -307,9 +323,22 @@ def api_get_project(project_id: str) -> Dict[str, Any]:
 
 @app.patch("/api/projects/{project_id}")
 async def api_update_project(project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    allowed = {"name", "raw_text", "scenes_dir", "settings", "stage", "overrides"}
+    allowed = {"name", "raw_text", "translated_raw_text", "scenes_dir", "settings", "stage", "overrides"}
     updates = {k: v for k, v in payload.items() if k in allowed}
     try:
+        if "translated_raw_text" in updates:
+            raw_override = updates.get("raw_text") if isinstance(updates.get("raw_text"), str) else None
+            meta = save_project(project_id, {k: v for k, v in updates.items() if k != "translated_raw_text"})
+            synced = _sync_manual_translated_script(
+                project_id,
+                str(updates.get("translated_raw_text") or ""),
+                raw_text_override=raw_override,
+            )
+            return {
+                "ok": True,
+                "project": synced["project"],
+                "scene_translations": synced["scene_translations"],
+            }
         meta = save_project(project_id, updates)
         return {"ok": True, "project": meta}
     except FileNotFoundError:
@@ -508,12 +537,115 @@ async def api_update_ignored_transcript_lines(project_id: str, payload: Dict[str
     return {"ok": True, "transcript": transcript, "cuts": cuts, "timeline": timeline}
 
 
+def _format_numbered_translations(
+    items: Dict[str, Dict[str, Any]],
+    ordered_ids: Optional[List[int]] = None,
+) -> str:
+    """Format scene_translations items into numbered lines (1. ...) preserving scene order."""
+    if not items:
+        return ""
+    lines: List[str] = []
+    seen = set()
+    if ordered_ids:
+        for oid in ordered_ids:
+            sid = str(oid)
+            entry = items.get(sid)
+            if not entry:
+                continue
+            txt = str(entry.get("ar") or "").strip()
+            if txt:
+                lines.append(f"{sid}. {txt}")
+                seen.add(sid)
+
+    remaining = [k for k in items.keys() if k not in seen]
+    remaining.sort(key=lambda x: (0, int(x)) if str(x).isdigit() else (1, str(x)))
+    for sid in remaining:
+        entry = items.get(sid) or {}
+        txt = str(entry.get("ar") or "").strip()
+        if txt:
+            lines.append(f"{sid}. {txt}")
+    return "\n".join(lines)
+
+
+def _sync_manual_translated_script(
+    project_id: str,
+    translated_raw_text: str,
+    raw_text_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Parse optional translated numbered script (any language) and sync with scene_translations.json by ID."""
+    import hashlib
+
+    meta = load_project(project_id)
+    src_raw = raw_text_override if isinstance(raw_text_override, str) else str(meta.get("raw_text") or "")
+    parsed_src = parse_numbered_segments(src_raw) if src_raw.strip() else {"segments": []}
+    src_map: Dict[str, str] = {
+        str(seg["id"]): str(seg.get("text") or "").strip()
+        for seg in (parsed_src.get("segments") or [])
+    }
+
+    cuts = load_cuts(project_id) or {}
+    for seg in (cuts.get("segments") or []):
+        sid = str(seg.get("id"))
+        if sid not in src_map:
+            src_map[sid] = str(seg.get("text") or seg.get("matched_text") or "").strip()
+
+    parsed_tr = parse_numbered_segments(translated_raw_text) if translated_raw_text.strip() else {"segments": [], "warnings": []}
+    items: Dict[str, Dict[str, Any]] = {}
+    tr_ids: List[int] = []
+    for seg in (parsed_tr.get("segments") or []):
+        sid = str(seg["id"])
+        tr_text = str(seg.get("text") or "").strip()
+        if not tr_text:
+            continue
+        tr_ids.append(int(seg["id"]))
+        src_text = src_map.get(sid, "")
+        shash = hashlib.sha1(src_text.encode("utf-8")).hexdigest()[:16] if src_text else ""
+        items[sid] = {
+            "source_hash": shash,
+            "source": src_text,
+            "ar": tr_text,
+            "en": src_text,
+            "manual": True,
+        }
+
+    meta = save_project(project_id, {"translated_raw_text": translated_raw_text})
+    save_scene_translations(project_id, {"items": items})
+
+    src_ids = sorted({int(k) for k in src_map.keys() if str(k).isdigit()})
+    tr_id_set = set(tr_ids)
+    src_id_set = set(src_ids)
+    matched_ids = sorted(src_id_set & tr_id_set)
+    missing_ids = sorted(src_id_set - tr_id_set) if tr_ids else []
+    extra_ids = sorted(tr_id_set - src_id_set) if src_ids else []
+
+    return {
+        "project": meta,
+        "segments": parsed_tr.get("segments") or [],
+        "warnings": parsed_tr.get("warnings") or [],
+        "matched_ids": matched_ids,
+        "missing_ids": missing_ids,
+        "extra_ids": extra_ids,
+        "scene_translations": {"items": items},
+    }
+
+
 @app.post("/api/projects/{project_id}/parse-text")
 async def api_parse_text(project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     raw_text = str(payload.get("raw_text") or "")
     save_project(project_id, {"raw_text": raw_text})
     parsed = parse_numbered_segments(raw_text)
     return {"ok": True, **parsed}
+
+
+@app.post("/api/projects/{project_id}/parse-translated-text")
+async def api_parse_translated_text(project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    translated_raw_text = str(payload.get("translated_raw_text") or "")
+    raw_override = payload.get("raw_text") if isinstance(payload.get("raw_text"), str) else None
+    try:
+        synced = _sync_manual_translated_script(project_id, translated_raw_text, raw_text_override=raw_override)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+    return {"ok": True, **synced}
 
 
 @app.post("/api/projects/{project_id}/import-script-file")
@@ -547,6 +679,38 @@ async def api_import_script_file(
     meta = save_project(project_id, {"raw_text": raw_text})
     parsed = parse_numbered_segments(raw_text)
     return {"ok": True, "project": meta, **parsed}
+
+
+@app.post("/api/projects/{project_id}/import-translated-script-file")
+async def api_import_translated_script_file(
+    project_id: str,
+    request: Request,
+    file: Optional[UploadFile] = File(default=None),
+) -> Dict[str, Any]:
+    """Load optional translated numbered script (any language) from a .txt file upload or local_path."""
+    try:
+        load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+
+    if file is not None:
+        raw_bytes = await file.read()
+    else:
+        body = await request.json()
+        lp = Path(str(body.get("local_path") or "").strip())
+        if not lp.exists() or not lp.is_file():
+            return JSONResponse(status_code=400, content={"ok": False, "error": "ملف الترجمة المحدد غير موجود."})
+        raw_bytes = lp.read_bytes()
+
+    if b"\x00" in raw_bytes:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "الملف المحدد ليس ملفاً نصياً (.txt)."})
+    try:
+        translated_raw_text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "تعذر قراءة الملف بترميز UTF-8."})
+
+    synced = _sync_manual_translated_script(project_id, translated_raw_text)
+    return {"ok": True, **synced}
 
 
 @app.post("/api/projects/{project_id}/match-cuts")
@@ -1152,7 +1316,15 @@ async def api_translate_scenes(project_id: str, payload: Optional[Dict[str, Any]
                 "scene_translations": {"items": items},
             }
         save_scene_translations(project_id, {"items": items})
-        return {"ok": True, "translated_count": translated_count, "scene_translations": {"items": items}}
+        ordered_ids = [int(s["id"]) for s in segments if str(s.get("id", "")).isdigit()]
+        translated_raw_text = _format_numbered_translations(items, ordered_ids=ordered_ids)
+        save_project(project_id, {"translated_raw_text": translated_raw_text})
+        return {
+            "ok": True,
+            "translated_count": translated_count,
+            "translated_raw_text": translated_raw_text,
+            "scene_translations": {"items": items},
+        }
     except (ValueError, ConnectionError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc), "scene_translations": {"items": items}}
 
@@ -1437,8 +1609,20 @@ def api_updates_plan() -> Dict[str, Any]:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
-@app.post("/api/updates/apply")
-def api_updates_apply() -> Dict[str, Any]:
+@app.get("/api/updates/staged")
+def api_updates_staged() -> Dict[str, Any]:
+    return {"ok": True, "staged": get_ready_staged_update()}
+
+
+@app.post("/api/updates/discard-staged")
+def api_updates_discard_staged() -> Dict[str, Any]:
+    discard_staged_update()
+    return {"ok": True}
+
+
+@app.post("/api/updates/download")
+def api_updates_download() -> Dict[str, Any]:
+    """Step 1: Download & SHA-1 verify changed files into staging/ WITHOUT applying or restarting."""
     try:
         plan = plan_github_update(include_commits=False)
     except UpdaterError as exc:
@@ -1453,7 +1637,7 @@ def api_updates_apply() -> Dict[str, Any]:
         _JOB_EVENTS[job_id] = cancel_ev
         _JOBS[job_id] = {
             "id": job_id,
-            "type": "update",
+            "type": "update_download",
             "status": "running",
             "progress": 0.0,
             "bytes_downloaded": 0,
@@ -1462,11 +1646,11 @@ def api_updates_apply() -> Dict[str, Any]:
             "total_mb": plan["total_mb"],
             "speed_mb_s": 0.0,
             "message": "جاري بدء تنزيل ملفات التحديث...",
-            "restarting": False,
+            "staged": None,
             "error": None,
         }
 
-    def _run_update() -> None:
+    def _run_download() -> None:
         try:
             def _on_prog(info: Dict[str, Any]) -> None:
                 _update_job(
@@ -1480,38 +1664,84 @@ def api_updates_apply() -> Dict[str, Any]:
                     message=info.get("message", "جاري التنزيل..."),
                 )
 
-            stage_root = stage_github_update(plan, progress_callback=_on_prog, cancel_event=cancel_ev)
+            stage_github_update(plan, progress_callback=_on_prog, cancel_event=cancel_ev)
+            ready = get_ready_staged_update()
             _update_job(
                 job_id,
                 status="done",
                 progress=100.0,
-                restarting=True,
-                message="اكتمل التنزيل والتحقق. جاري استبدال الملفات وإعادة تشغيل الخادم...",
+                staged=ready,
+                message="تم تنزيل التحديث والتحقق منه ✓ — اضغط «تطبيق التحديث» لتفعيله فوراً.",
             )
-            _trigger_swap_and_restart({"action": "apply", "stage_dir": str(stage_root)})
         except InterruptedError as exc:
-            _update_job(job_id, status="cancelled", error=str(exc), message="تم إلغاء التحديث.")
+            _update_job(job_id, status="cancelled", error=str(exc), message="تم إلغاء التنزيل.")
         except UpdaterError as exc:
-            _update_job(job_id, status="error", error=str(exc), message="تعذر إكمال التحديث.")
+            _update_job(job_id, status="error", error=str(exc), message="تعذر تنزيل التحديث.")
         except Exception as exc:
-            logger.error("Update apply error: %s", redact_secrets(str(exc)))
-            _update_job(job_id, status="error", error="حدث خطأ أثناء تنزيل التحديث. لم يتم تغيير أي ملف.", message="فشل التحديث.")
+            logger.error("Update download error: %s", redact_secrets(str(exc)))
+            _update_job(job_id, status="error", error="حدث خطأ أثناء تنزيل التحديث. لم يتم تغيير أي ملف.", message="فشل التنزيل.")
 
-    threading.Thread(target=_run_update, daemon=True).start()
+    threading.Thread(target=_run_download, daemon=True).start()
     return {"ok": True, "job_id": job_id, "plan": plan}
+
+
+@app.post("/api/updates/apply-staged")
+def api_updates_apply_staged() -> Dict[str, Any]:
+    """
+    Step 2: Apply already-downloaded update cleanly while preserving projects & settings.json.
+    - Pure frontend/metadata updates apply IN-PLACE instantly (mode='refresh', no server restart!).
+    - Backend Python updates swap cleanly via supervisor/helper (mode='reload_server', returns old_boot_id).
+    """
+    staged = get_ready_staged_update()
+    if not staged:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "لا يوجد تحديث منزّل جاهز للتطبيق. نزّل التحديث أولاً."})
+
+    stage_root = Path(staged["stage_root"])
+    plan = _read_json(stage_root / "plan.json")
+    if not isinstance(plan, dict):
+        discard_staged_update()
+        return JSONResponse(status_code=400, content={"ok": False, "error": "ملف خطة التحديث غير صالح. يرجى إعادة تنزيل التحديث."})
+
+    if is_frontend_only_plan(plan):
+        res = apply_staged_update(BASE_DIR, stage_root, skip_self_test=True)
+        if not res.get("ok"):
+            return JSONResponse(status_code=400, content=res)
+        return {
+            "ok": True,
+            "mode": "refresh",
+            "new_version": res.get("new_version"),
+            "changelog": res.get("changelog") or [],
+            "message": "تم تطبيق التحديث بنجاح ✓ جاري تحديث الواجهة...",
+        }
+
+    # Backend Python files changed: swap cleanly via helper/supervisor and wait for new boot_id
+    target_ver = str(plan.get("new_version") or staged.get("new_version") or "")
+    _trigger_swap_and_restart({"action": "apply", "stage_dir": str(stage_root)})
+    return {
+        "ok": True,
+        "mode": "reload_server",
+        "old_boot_id": SERVER_BOOT_ID,
+        "new_version": target_ver,
+        "message": "جاري تطبيق التحديث وتحديث الصفحة تلقائياً...",
+    }
+
+
+@app.post("/api/updates/apply")
+def api_updates_apply() -> Dict[str, Any]:
+    """Legacy wrapper: downloads into staging (or uses existing staged update)."""
+    return api_updates_download()
 
 
 @app.post("/api/updates/local-zip")
 async def api_updates_local_zip(file: UploadFile = File(...)) -> Dict[str, Any]:
-    """Offline fallback: stage and apply update from an uploaded .zip release."""
+    """Offline fallback: stage update from an uploaded .zip release ready for one-click Apply."""
     tmp_zip = BASE_DIR / "staging" / f"upload_{uuid.uuid4().hex[:6]}.zip"
     tmp_zip.parent.mkdir(parents=True, exist_ok=True)
     try:
         with open(tmp_zip, "wb") as f:
             shutil.copyfileobj(file.file, f)
         res = stage_local_update(tmp_zip)
-        _trigger_swap_and_restart({"action": "apply", "stage_dir": res["stage_root"]})
-        return {"ok": True, "restarting": True, "plan": res["plan"]}
+        return {"ok": True, "staged": res["staged"], "plan": res["plan"]}
     except UpdaterError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
     finally:
@@ -1520,12 +1750,11 @@ async def api_updates_local_zip(file: UploadFile = File(...)) -> Dict[str, Any]:
 
 @app.post("/api/updates/local-folder")
 async def api_updates_local_folder(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Offline fallback: stage and apply update from a local folder path."""
+    """Offline fallback: stage update from a local folder path ready for one-click Apply."""
     folder = str(payload.get("path") or "").strip()
     try:
         res = stage_local_update(Path(folder))
-        _trigger_swap_and_restart({"action": "apply", "stage_dir": res["stage_root"]})
-        return {"ok": True, "restarting": True, "plan": res["plan"]}
+        return {"ok": True, "staged": res["staged"], "plan": res["plan"]}
     except UpdaterError as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
@@ -1544,7 +1773,7 @@ async def api_updates_rollback(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not (bdir / "backup_meta.json").exists():
         return JSONResponse(status_code=404, content={"ok": False, "error": "النسخة الاحتياطية غير موجودة."})
     _trigger_swap_and_restart({"action": "rollback", "backup_id": Path(backup_id).name})
-    return {"ok": True, "restarting": True}
+    return {"ok": True, "restarting": True, "old_boot_id": SERVER_BOOT_ID}
 
 
 @app.post("/api/updates/ack-result")

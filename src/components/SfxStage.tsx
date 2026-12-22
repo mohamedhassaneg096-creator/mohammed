@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Eye,
+  EyeOff,
   Maximize2,
   Minimize2,
   Pause,
@@ -158,6 +160,8 @@ export const SfxStage: React.FC<SfxStageProps> = ({
 
   // AI settings & status
   const [aiSettings, setAiSettings] = useState<SfxAiSettings>(() => loadSfxAiSettings());
+  const [editingAiKey, setEditingAiKey] = useState(false);
+  const [showAiKey, setShowAiKey] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiStatusMsg, setAiStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [aiWarnings, setAiWarnings] = useState<string[]>([]);
@@ -1063,19 +1067,84 @@ export const SfxStage: React.FC<SfxStageProps> = ({
 
           <div className="space-y-2.5 text-xs">
             <div>
-              <label className="block font-semibold mb-1">مفتاح API (يُحفظ على جهازك)</label>
-              <input
-                type="password"
-                value={aiSettings.apiKey}
-                onChange={(e) => {
-                  const next = { ...aiSettings, apiKey: e.target.value };
-                  setAiSettings(next);
-                  saveSfxAiSettings(next);
-                }}
-                placeholder="أدخل مفتاح Gemini API (أو اتركه فارغاً لاستخدام مفتاح الخادم)"
-                className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg border text-sm sm:text-xs"
-                style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
-              />
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="font-semibold">مفتاح API (يُحفظ على جهازك)</label>
+                {aiSettings.apiKey ? (
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded border" style={{ borderColor: 'var(--success-text)', color: 'var(--success-text)' }}>
+                    محفوظ بشكل دائم ✓
+                  </span>
+                ) : (
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>لا يوجد مفتاح محفوظ</span>
+                )}
+              </div>
+              {aiSettings.apiKey && !editingAiKey ? (
+                <div
+                  dir="ltr"
+                  className="h-9 px-3 rounded-lg border flex items-center justify-between gap-2"
+                  style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
+                >
+                  <span className="font-mono text-xs tracking-widest font-semibold truncate">
+                    {aiSettings.apiKey.length <= 8 ? '••••••••' : `••••••••${aiSettings.apiKey.slice(-4)}`}
+                  </span>
+                  <div dir="rtl" className="inline-flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setEditingAiKey(true)}
+                      className="h-6 px-2.5 rounded border text-[11px] font-semibold cursor-pointer"
+                      style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                    >
+                      تغيير
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = { ...aiSettings, apiKey: '', connected: false };
+                        setAiSettings(next);
+                        saveSfxAiSettings(next);
+                        setEditingAiKey(false);
+                      }}
+                      className="h-6 px-2.5 rounded border text-[11px] font-semibold cursor-pointer"
+                      style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                    >
+                      حذف
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div dir="ltr" className="flex items-center gap-1.5">
+                  <input
+                    type={showAiKey ? 'text' : 'password'}
+                    value={aiSettings.apiKey}
+                    onChange={(e) => {
+                      const next = { ...aiSettings, apiKey: e.target.value };
+                      setAiSettings(next);
+                      saveSfxAiSettings(next);
+                    }}
+                    placeholder="أدخل مفتاح Gemini API (أو اتركه فارغاً لاستخدام مفتاح الخادم)"
+                    className="flex-1 min-w-0 min-h-[38px] px-3 py-2 rounded-lg border text-xs font-mono"
+                    style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAiKey((v) => !v)}
+                    className="h-[38px] px-2.5 rounded-lg border inline-flex items-center justify-center cursor-pointer shrink-0"
+                    style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                    title="إظهار أو إخفاء"
+                  >
+                    {showAiKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                  {aiSettings.apiKey && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingAiKey(false)}
+                      className="h-[38px] px-2.5 rounded-lg border text-[11px] font-semibold cursor-pointer shrink-0"
+                      style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                    >
+                      تم
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>

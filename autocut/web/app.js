@@ -65,6 +65,8 @@
     showPasteBox: false,
     inputsMissingList: null,
     showQuickPathBox: false,
+    showTranslatedScriptBox: false,
+    sfxEditingAiKey: false,
     waveformCache: {}, // url -> number[] peaks
     activeJob: null,
     pollTimer: null,
@@ -89,6 +91,7 @@
     updateModalTab: "updates",
     updatePlan: null,
     updatePlanError: null,
+    stagedUpdate: null,
     updateJob: null,
     updatePollTimer: null,
     updateTestResult: null,
@@ -402,6 +405,9 @@
         banner.classList.add("hidden");
       }
 
+      state.stagedUpdate = h.staged_update || null;
+      updateReadyBadge(state.stagedUpdate);
+
       if (h.last_update_result) {
         const res = h.last_update_result;
         const uBanner = document.getElementById("update-result-banner");
@@ -415,7 +421,9 @@
             const cl = Array.isArray(res.changelog) ? res.changelog.slice(0, 5) : [];
             uBody.innerHTML = cl.length
               ? `<ul class="update-list">${cl.map((c) => `<li>${esc(c)}</li>`).join("")}</ul>`
-              : "تم التحقق من سلامة الملفات وتشغيل البرنامج بنجاح.";
+              : res.frontend_only
+                ? "تم تحديث الواجهة فوراً مع الحفاظ الكامل على مشاريعك وإعداداتك."
+                : "تم التحقق من سلامة الملفات وتشغيل البرنامج بنجاح.";
             toast(`تم التحديث إلى ${res.new_version}`, "success");
           } else {
             uBanner.classList.add("alert-error");
@@ -438,11 +446,13 @@
     const stepper = document.getElementById("stepper-bar");
     const revBtn = document.getElementById("review-step-btn");
     const revArrow = document.getElementById("review-step-arrow");
+    const exitBtn = document.getElementById("btn-exit-project");
 
     if (state.view === "home" || !state.project) {
       projName.classList.add("hidden");
       saveStatus.classList.add("hidden");
       stepper.classList.add("hidden");
+      if (exitBtn) exitBtn.classList.add("hidden");
       return;
     }
 
@@ -450,6 +460,7 @@
     projName.classList.remove("hidden");
     saveStatus.classList.remove("hidden");
     stepper.classList.remove("hidden");
+    if (exitBtn) exitBtn.classList.toggle("hidden", state.view === "inputs");
 
     const hasOutput = Boolean(state.project.export_report || state.hasOutput);
     revBtn.classList.toggle("hidden", !hasOutput);
@@ -525,6 +536,7 @@
     state.hasOutput = Boolean(data.has_output);
     state.transcriptImportError = null;
     state.inputsMissingList = null;
+    state.showTranslatedScriptBox = false;
     state.companions = null;
     try {
       state.globalSettings = await api("/api/settings/global");
@@ -948,11 +960,20 @@
         </div>`
       : "";
 
+    const trRawText = typeof p.translated_raw_text === "string" && p.translated_raw_text
+      ? p.translated_raw_text
+      : formatTranslationsAsNumberedText(state.sceneTranslations, parsed.segments || []);
+    const parsedTr = parseNumberedPreviewClient(trRawText);
+    const trSegCount = parsedTr.segments?.length || 0;
+    const matchInfo = computeScriptMatchSummary(parsed.segments || [], parsedTr.segments || []);
+
+    const showTrEditor = Boolean(state.showTranslatedScriptBox || trRawText.trim());
+
     const scenesThumbsHtml = sceneEntries.length
-      ? `<div class="scene-thumb-strip-mini">
-          ${sceneEntries.slice(0, 12).map((sc) => `
-            <div class="scene-mini-chip" title="${esc(sc.filename)}">
-              ${sc.thumbnail_url ? `<img src="${esc(sc.thumbnail_url)}" alt="#${sc.number}" />` : `<div style="height:42px;display:flex;align-items:center;justify-content:center;font-size:11px">#${sc.number}</div>`}
+      ? `<div class="inp-sc2-thumbs">
+          ${sceneEntries.slice(0, 14).map((sc) => `
+            <div class="inp-sc2-chip" title="${esc(sc.filename)}">
+              ${sc.thumbnail_url ? `<img src="${esc(sc.thumbnail_url)}" alt="#${sc.number}" />` : `<div class="inp-sc2-thumb-empty"></div>`}
               <span class="tabular">#${sc.number}</span>
             </div>
           `).join("")}
@@ -962,226 +983,265 @@
     const bgLabel = p.settings.background_fill === "black" ? "خلفية سوداء" : "تمويه الخلفية";
 
     outlet.innerHTML = `
-      <div class="section-header" style="margin-bottom:12px">
-        <div>
-          <h1 class="section-title">مشروع جديد</h1>
-          <p class="section-subtitle">رتّب المواد الأربع هنا، أو أسقط مجلد المشروع دفعة واحدة ثم اضغط التشغيل.</p>
-        </div>
-        <button class="btn" id="btn-inputs-cuts-screen">فتح شاشة التفريغ (استيراد)</button>
-      </div>
-
-      <!-- Top Row: Project Name + Quick Folder Dropzone -->
-      <div class="new-proj-top-row">
-        <div class="card" style="padding:14px 16px;display:flex;flex-direction:column;justify-content:center">
-          <label class="field-label" for="proj-name-input" style="margin-bottom:6px">اسم المشروع</label>
-          <input class="input" id="proj-name-input" value="${esc(p.name || "")}" placeholder="مثال: وثائقي الحضارة الأندلسية" />
-        </div>
-
-        <div class="quick-folder-zone" id="quick-folder-dz">
-          <div style="min-width:0">
-            <div style="font-weight:700;font-size:14px">مشروع سريع من فولدر</div>
-            <div class="field-hint" style="margin-top:2px">أسقط مجلد المشروع هنا لتعبئة الصوت والتفريغ و<span class="mono">script.txt</span> و<span class="mono">scenes/</span> تلقائياً</div>
+      <div class="inp-v2">
+        <!-- Top Row: Project Name (Right) | Quick Folder + شاشة التفريغ + Exit Arrow (Left) -->
+        <div class="inp-v2-topbar">
+          <div class="inp-v2-name-group">
+            <label class="inp-v2-name-label" for="proj-name-input">اسم المشروع</label>
+            <input class="inp-v2-name-input" id="proj-name-input" value="${esc(p.name || "")}" placeholder="اكتب اسم المشروع هنا..." />
           </div>
-          <div style="display:flex;gap:8px;flex-shrink:0" onclick="event.stopPropagation()">
-            <label class="btn btn-sm" style="cursor:pointer">
-              اختر مجلد
-              <input type="file" id="quick-folder-input" webkitdirectory directory multiple style="display:none" />
-            </label>
-            <button class="btn btn-sm btn-ghost" id="btn-toggle-quick-path">مسار محلي</button>
+
+          <div class="inp-v2-top-left">
+            <div class="quick-folder-zone inp-v2-qf" id="quick-folder-dz" title="اسحب مجلد المشروع هنا لتعبئة الصوت والتفريغ والنص والمشاهد تلقائياً">
+              <span class="inp-v2-qf-label">مشروع سريع: أسقط الفولدر هنا</span>
+              <div class="inp-v2-qf-btns" onclick="event.stopPropagation()">
+                <label class="btn btn-sm inp-v2-btn" style="cursor:pointer">
+                  اختر مجلد
+                  <input type="file" id="quick-folder-input" webkitdirectory directory multiple style="display:none" />
+                </label>
+                <button class="btn btn-sm inp-v2-btn" id="btn-toggle-quick-path" type="button">مسار محلي</button>
+              </div>
+            </div>
+            <button class="btn btn-sm inp-v2-btn" id="btn-inputs-cuts-screen" type="button">شاشة التفريغ</button>
+            <button class="btn btn-sm btn-exit-project inp-v2-exit" id="btn-exit-project-inline" type="button" title="الخروج من المشروع والعودة لقائمة المشاريع" aria-label="الخروج من المشروع">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+            </button>
           </div>
         </div>
-      </div>
 
-      ${state.showQuickPathBox ? `
-        <div class="card" style="padding:12px 16px;margin-bottom:16px">
-          <div style="display:flex;gap:8px;align-items:center">
-            <input class="input mono" style="direction:ltr;text-align:left" id="quick-folder-path-input" placeholder="C:\\Projects\\MyEpisode" />
-            <button class="btn btn-primary btn-sm" id="btn-apply-quick-path">فحص وتعبئة</button>
-          </div>
-        </div>
-      ` : ""}
-
-      <!-- 2x2 Grid of 4 Numbered Material Cards -->
-      <div class="materials-grid">
-        <!-- Card 1: Audio -->
-        <section class="material-card">
-          <div class="material-card-head">
-            <div class="material-card-title">
-              <span class="card-step-num tabular">1</span>
-              <span>الصوت</span>
-            </div>
-            ${audioStatus}
-          </div>
-
-          <div class="dropzone" id="audio-dropzone">
-            <input type="file" id="audio-file-input" accept=".mp3,.wav,.m4a,.ogg,.aac,.flac,.mp4,audio/*" />
-            <div style="font-weight:600;font-size:13.5px">اسحب ملف الصوت هنا أو انقر للاختيار</div>
-            <div class="field-hint">MP3 · WAV · M4A · OGG — يبقى الصوت أصلياً دون قص</div>
-          </div>
-
-          ${hasAudio ? `
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px">
-              <strong class="ltr-name mono">${esc(p.audio_filename)}</strong>
-              <span class="mono" style="color:var(--text-2)">${fmtDur(p.audio_duration)}</span>
-            </div>
-            <div class="waveform-box">
-              <canvas class="waveform-canvas" id="inputs-waveform-canvas"></canvas>
-            </div>
-            <audio id="inputs-audio-player" controls src="/api/projects/${esc(p.id)}/audio" style="width:100%;height:34px"></audio>
-          ` : `<div class="field-hint" style="margin-top:0">لم يتم اختيار ملف صوت بعد.</div>`}
-
-          ${companionHtml}
-        </section>
-
-        <!-- Card 2: Transcript -->
-        <section class="material-card">
-          <div class="material-card-head">
-            <div class="material-card-title">
-              <span class="card-step-num tabular">2</span>
-              <span>التفريغ</span>
-            </div>
-            ${trStatus}
-          </div>
-
-          <div class="vibe-guide-box">
-            <strong>استيراد من Vibe أو Whisper:</strong>
-            في برنامج <span class="mono">Vibe</span> افتح <strong>More Options</strong> ← فعّل <strong>Word timestamps</strong> ← صدّر بصيغة <strong>JSON</strong>.
-            (يقبل أيضاً <span class="mono">SRT</span> و <span class="mono">VTT</span>).
-          </div>
-
-          <div class="dropzone" id="tr-card-dropzone">
-            <input type="file" id="tr-card-file-input" accept=".json,.srt,.vtt,text/plain" />
-            <div style="font-weight:600;font-size:13.5px">اسحب ملف التفريغ (<span class="mono">JSON / SRT / VTT</span>) أو انقر للاختيار</div>
-          </div>
-
-          ${hasTr ? `
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-              <span class="ltr-name mono" style="font-size:13px;font-weight:600">${esc(tr.filename)}</span>
-              <span class="precision-badge ${tr.precision === "word" ? "precision-word" : "precision-sentence"}">${esc(tr.format_label)}</span>
-            </div>
-            <div class="meta-line">
-              <span class="tabular">${tr.stats?.word_count || 0} كلمة</span>
-              <span>·</span>
-              <span>آخر توقيت: <span class="mono">${fmtTime(tr.last_timestamp)}</span></span>
-              <span>·</span>
-              <span>التغطية: <span class="tabular">${tr.coverage_pct}%</span></span>
-              ${suspCount ? `<span>·</span><span style="color:var(--warning-text)">${suspCount === 1 ? "سطر مشبوه واحد" : suspCount === 2 ? "سطران مشبوهان" : `${suspCount} سطور مشبوهة`}</span>` : ""}
-            </div>
-            ${tr.precision_hint ? `<div class="alert alert-warning" style="margin-bottom:0">${esc(tr.precision_hint)}</div>` : ""}
-          ` : `<div class="field-hint" style="margin-top:0">لم يتم استيراد ملف تفريغ بعد.</div>`}
-
-          ${renderImportErrorHtml(state.transcriptImportError)}
-        </section>
-
-        <!-- Card 3: Numbered Script -->
-        <section class="material-card">
-          <div class="material-card-head">
-            <div class="material-card-title">
-              <span class="card-step-num tabular">3</span>
-              <span>النص المرقّم</span>
-            </div>
-            <div style="display:flex;align-items:center;gap:8px">
-              <span class="tabular" id="parsed-seg-count" style="font-size:12px;color:var(--accent);font-weight:700">${segCount} مقطع</span>
-              ${scriptStatus}
-            </div>
-          </div>
-
-          <textarea class="textarea" id="raw-text-input" style="min-height:175px" placeholder="1. الجملة الأولى للمشهد الأول&#10;2. الجملة الثانية للمشهد الثاني&#10;3. ...">${esc(p.raw_text || "")}</textarea>
-
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <button class="btn btn-sm btn-primary" id="btn-translate-script" ${state.sceneTranslationsLoading ? "disabled" : ""}>${state.sceneTranslationsLoading ? "جاري ترجمة النص بالكامل..." : "ترجمة النص"}</button>
-              <label class="btn btn-sm" style="cursor:pointer">
-                استيراد ملف .txt
-                <input type="file" id="script-txt-input" accept=".txt,text/plain" style="display:none" />
-              </label>
-            </div>
-            <span class="field-hint" style="margin-top:0">يقبل <span class="mono">1 نص</span> · <span class="mono">1.</span> · <span class="mono">[1]</span> · <span class="mono">١:</span></span>
-          </div>
-
-          <div id="inputs-translation-preview">${renderInputsTranslationPreviewHtml(parsed.segments || [])}</div>
-
-          <div id="text-warnings-box">
-            ${(parsed.warnings || []).map((w) => `<div class="alert alert-warning" style="margin-bottom:6px">${esc(w)}</div>`).join("")}
-          </div>
-        </section>
-
-        <!-- Card 4: Scenes -->
-        <section class="material-card">
-          <div class="material-card-head">
-            <div class="material-card-title">
-              <span class="card-step-num tabular">4</span>
-              <span>المشاهد</span>
-            </div>
-            ${scenesStatus}
-          </div>
-
-          <div style="display:flex;gap:8px">
-            <input class="input mono" style="direction:ltr;text-align:left" id="scenes-dir-input" value="${esc(p.scenes_dir || "")}" placeholder="C:\\Videos\\MyScenes" />
-            <button class="btn btn-sm" id="btn-pick-folder">استعراض</button>
-            <button class="btn btn-sm btn-primary" id="btn-scan-scenes">فحص</button>
-          </div>
-
-          <div class="dropzone" id="scenes-dropzone" style="padding:12px">
-            <input type="file" id="scenes-files-input" multiple accept=".png,.jpg,.jpeg,.webp,.mp4,.mov,.mkv,.webm" />
-            <div style="font-size:13px;font-weight:600">أو اسحب صور ومقاطع المشاهد هنا (1.png، scene_2.mp4...)</div>
-          </div>
-
-          ${scan ? (
-            !scan.ok && scan.error
-              ? `<div class="alert alert-error" style="margin-bottom:0">${esc(scan.error)}</div>`
-              : `<div class="meta-line">
-                  <strong class="tabular">${sceneCount} مشهد</strong>
-                  <span>(<span class="tabular">${imgCount}</span> صورة · <span class="tabular">${vidCount}</span> فيديو)</span>
-                </div>
-                ${scenesThumbsHtml}
-                ${scan.missing_numbers?.length ? `<div class="alert alert-warning" style="margin-bottom:0"><strong>أرقام مفقودة:</strong> <span class="tabular">${esc(scan.missing_numbers.join("، "))}</span></div>` : ""}
-                ${scan.extra_numbers?.length ? `<div class="alert alert-warning" style="margin-bottom:0"><strong>مشاهد بدون نص:</strong> <span class="tabular">${esc(scan.extra_numbers.join("، "))}</span></div>` : ""}`
-          ) : `<div class="field-hint" style="margin-top:0">لم يتم فحص مجلد المشاهد بعد.</div>`}
-        </section>
-      </div>
-
-      <!-- Compact Settings Summary Line -->
-      <div class="settings-summary-strip">
-        <div class="meta-line" style="font-size:13px;gap:12px">
-          <span>الإعدادات:</span>
-          <span>الدقة <strong class="mono">${esc(p.settings.resolution)}</strong></span>
-          <span>·</span>
-          <span><strong class="tabular">${p.settings.fps} fps</strong></span>
-          <span>·</span>
-          <span>استهلاك الجهاز: <strong>${esc(RESOURCE_MODES[p.settings.resource_mode || "light"] || "خفيف")}</strong></span>
-          <span>·</span>
-          <span>مدة الحركة <strong class="mono">${Number(p.settings.default_motion_duration ?? 3.5).toFixed(1)}s</strong></span>
-          <span>·</span>
-          <span><strong>${esc(bgLabel)}</strong></span>
-        </div>
-        <button class="btn btn-sm" id="btn-inputs-settings">تعديل</button>
-      </div>
-
-      <div id="inputs-missing-callout">
-        ${state.inputsMissingList ? `
-          <div class="alert alert-warning" style="margin-top:14px;margin-bottom:0">
-            <div>
-              <strong>لا يمكن بدء التشغيل التلقائي بعد — ينقص:</strong>
-              <span style="margin-inline-start:6px">${esc(state.inputsMissingList.join("، "))}</span>
-            </div>
+        ${state.showQuickPathBox ? `
+          <div class="inp-quick-path-bar">
+            <input class="input mono inp-input-sm" style="direction:ltr;text-align:left" id="quick-folder-path-input" placeholder="C:\\Projects\\MyEpisode" />
+            <button class="btn btn-primary btn-sm inp-v2-btn" id="btn-apply-quick-path">فحص وتعبئة</button>
           </div>
         ` : ""}
-      </div>
 
-      <div class="action-footer">
-        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-          <button class="btn" id="btn-manual-match">مطابقة ومراجعة نقاط القص</button>
-          <span class="field-hint" style="margin:0">مفيش حاجة بتشتغل قبل ما تدوس</span>
+        <!-- Row 1: Card 1 (Audio) & Card 2 (Transcript) -->
+        <div class="inp-v2-grid">
+          <!-- Card 1: Audio -->
+          <section class="inp-v2-card" id="audio-dropzone">
+            <input type="file" id="audio-file-input" accept=".mp3,.wav,.m4a,.ogg,.aac,.flac,.mp4,audio/*" style="display:none" />
+            <div class="inp-v2-card-head">
+              <div class="inp-v2-card-title">
+                <span class="card-step-num inp-step-num tabular">1</span>
+                <span>الصوت</span>
+                ${audioStatus}
+              </div>
+            </div>
+
+            ${hasAudio ? `
+              <div class="inp-v2-file-row">
+                <label class="btn btn-sm inp-v2-btn" for="audio-file-input" style="cursor:pointer">تغيير الملف</label>
+                <span class="ltr-name mono inp-v2-fname">${esc(p.audio_filename)}</span>
+              </div>
+              <div class="inp-v2-audio-strip">
+                <button type="button" class="inp-v2-play-btn" id="inp-audio-play-btn" aria-label="تشغيل أو إيقاف الصوت">
+                  <svg id="inp-play-icon" width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                </button>
+                <span class="mono tabular inp-v2-time" id="inp-audio-timer">0:00 / ${fmtDur(p.audio_duration)}</span>
+                <canvas class="waveform-canvas inp-v2-wave" id="inputs-waveform-canvas"></canvas>
+                <audio id="inputs-audio-player" src="/api/projects/${esc(p.id)}/audio" preload="metadata" style="display:none"></audio>
+              </div>
+            ` : `
+              <label class="dropzone inp-v2-dz" for="audio-file-input">
+                <div class="inp-dz-title">اسحب ملف الصوت هنا أو انقر للاختيار</div>
+                <div class="inp-dz-hint">MP3 · WAV · M4A · OGG</div>
+              </label>
+            `}
+            ${companionHtml}
+          </section>
+
+          <!-- Card 2: Transcript -->
+          <section class="inp-v2-card" id="tr-card-dropzone">
+            <input type="file" id="tr-card-file-input" accept=".json,.srt,.vtt,text/plain" style="display:none" />
+            <div class="inp-v2-card-head">
+              <div class="inp-v2-card-title">
+                <span class="card-step-num inp-step-num tabular">2</span>
+                <span>التفريغ</span>
+              </div>
+              ${trStatus}
+            </div>
+
+            ${hasTr ? `
+              <div class="inp-v2-file-row">
+                <label class="btn btn-sm inp-v2-btn" for="tr-card-file-input" style="cursor:pointer">تغيير الملف</label>
+                <span class="ltr-name mono inp-v2-fname">${esc(tr.filename)}</span>
+              </div>
+              <div class="inp-v2-stats-strip">
+                <span class="inp-v2-stats-text tabular">
+                  ${tr.stats?.word_count || 0} كلمة · آخر توقيت <span class="mono">${fmtTime(tr.last_timestamp)}</span> · التغطية ${tr.coverage_pct}%
+                  ${suspCount ? ` · <span style="color:var(--warning-text)">${suspCount} مشبوه</span>` : ""}
+                </span>
+                ${tr.precision === "sentence"
+                  ? `<span class="inp-v2-precision-tip">لدقة أعلى: صدّر JSON مع Word timestamps</span>`
+                  : `<span class="precision-badge precision-word">${esc(tr.format_label)}</span>`}
+              </div>
+            ` : `
+              <label class="dropzone inp-v2-dz" for="tr-card-file-input">
+                <div class="inp-dz-title">اسحب ملف التفريغ (<span class="mono">JSON / SRT / VTT</span>)</div>
+                <div class="inp-dz-hint">من Vibe: فعّل Word timestamps ← صدّر JSON</div>
+              </label>
+            `}
+            ${renderImportErrorHtml(state.transcriptImportError)}
+          </section>
+
+          <!-- Card 3: Numbered Script (Original LEFT + Optional Translated RIGHT) -->
+          <section class="inp-v2-card inp-v2-script-card">
+            <div class="inp-v2-card-head">
+              <div class="inp-v2-card-title">
+                <span class="card-step-num inp-step-num tabular">3</span>
+                <span>النص المرقّم</span>
+                <span class="tabular inp-v2-count" id="parsed-seg-count">${segCount} مقطع</span>
+                ${scriptStatus}
+              </div>
+              ${trSegCount ? `<span class="tabular inp-count-optional" id="parsed-tr-count">${trSegCount} مترجم</span>` : `<span class="hidden" id="parsed-tr-count"></span>`}
+            </div>
+
+            <div class="inp-v2-dual" dir="ltr">
+              <div class="inp-v2-col">
+                <textarea class="textarea inp-v2-textarea" id="raw-text-input" dir="auto" placeholder="1 - First scene text...&#10;2 - Second scene text...">${esc(p.raw_text || "")}</textarea>
+              </div>
+
+              <div class="inp-v2-col">
+                ${showTrEditor ? `
+                  <div class="inp-v2-tr-editor">
+                    <div class="inp-v2-tr-head" dir="rtl">
+                      <span>النص المترجم <small>(اختياري — أي لغة)</small></span>
+                      <div style="display:flex;gap:4px;align-items:center">
+                        <label class="inp-mini-import" title="استيراد ملف النص المترجم .txt">
+                          txt
+                          <input type="file" id="translated-script-txt-input" accept=".txt,text/plain" style="display:none" />
+                        </label>
+                        ${!trRawText.trim() ? `<button type="button" class="inp-v2-tr-close" id="btn-hide-tr-box" title="إخفاء">×</button>` : ""}
+                      </div>
+                    </div>
+                    <textarea class="textarea inp-v2-textarea inp-v2-textarea-tr" id="translated-raw-text-input" dir="auto" placeholder="1. النص المترجم للمشهد الأول...&#10;2. النص المترجم للمشهد الثاني...">${esc(trRawText)}</textarea>
+                  </div>
+                ` : `
+                  <div class="inp-v2-tr-empty" dir="rtl">
+                    <div class="inp-v2-tr-empty-label">النص المترجم (اختياري)</div>
+                    <button type="button" class="btn btn-sm inp-v2-add-tr-btn" id="btn-show-tr-box">+ أضف النص المترجم</button>
+                  </div>
+                `}
+              </div>
+            </div>
+
+            <div class="inp-v2-script-actions">
+              <label class="btn btn-sm inp-v2-btn" style="cursor:pointer">
+                استيراد ملف txt.
+                <input type="file" id="script-txt-input" accept=".txt,text/plain" style="display:none" />
+              </label>
+              <button class="btn btn-sm inp-v2-btn" id="btn-translate-script" ${state.sceneTranslationsLoading ? "disabled" : ""}>
+                ${state.sceneTranslationsLoading ? "جاري الترجمة..." : "ترجمة النص"}
+              </button>
+              <span class="inp-dz-hint inp-v2-match-note" id="script-match-hint">${matchInfo.matched ? esc(matchInfo.hint) : ""}</span>
+            </div>
+
+            <div id="text-warnings-box" class="inp-warnings-compact">
+              ${(parsed.warnings || []).map((w) => `<div class="alert alert-warning inp-alert-xs">${esc(w)}</div>`).join("")}
+            </div>
+          </section>
+
+          <!-- Card 4: Scenes -->
+          <section class="inp-v2-card inp-v2-scenes-card">
+            <div class="inp-v2-card-head">
+              <div class="inp-v2-card-title">
+                <span class="card-step-num inp-step-num tabular">4</span>
+                <span>المشاهد</span>
+              </div>
+              <div class="inp-v2-scenes-meta">
+                ${scan && sceneCount ? `<span class="tabular inp-v2-muted-strong">${sceneCount} مشهد (${imgCount} صورة · ${vidCount} فيديو)</span>` : ""}
+                ${scenesStatus}
+              </div>
+            </div>
+
+            <div class="inp-v2-scenes-row">
+              <input class="input mono inp-input-sm" style="direction:ltr;text-align:left" id="scenes-dir-input" value="${esc(p.scenes_dir || "")}" placeholder="C:\\Videos\\MyScenes" />
+              <button class="btn btn-sm inp-v2-btn" id="btn-pick-folder">استعراض</button>
+              <button class="btn btn-sm btn-primary inp-v2-btn" id="btn-scan-scenes">فحص</button>
+            </div>
+
+            ${scan ? (
+              !scan.ok && scan.error
+                ? `<div class="alert alert-error inp-alert-xs">${esc(scan.error)}</div>`
+                : `${scenesThumbsHtml}
+                  ${scan.missing_numbers?.length ? `<div class="alert alert-warning inp-alert-xs"><strong>مفقودة:</strong> <span class="tabular">${esc(scan.missing_numbers.join("، "))}</span></div>` : ""}
+                  ${scan.extra_numbers?.length ? `<div class="alert alert-warning inp-alert-xs"><strong>بدون نص:</strong> <span class="tabular">${esc(scan.extra_numbers.join("، "))}</span></div>` : ""}`
+            ) : `<div class="inp-empty-line">لم يتم فحص مجلد المشاهد بعد.</div>`}
+
+            <label class="inp-v2-scenes-drop" id="scenes-dropzone">
+              <input type="file" id="scenes-files-input" multiple accept=".png,.jpg,.jpeg,.webp,.mp4,.mov,.mkv,.webm" style="display:none" />
+              <span>أو اسحب صور ومقاطع المشاهد هنا</span>
+            </label>
+          </section>
         </div>
-        <button class="btn btn-primary btn-lg" id="btn-auto-run">ابدأ التشغيل التلقائي</button>
+
+        <!-- Settings Summary Bar -->
+        <div class="inp-v2-settings-bar">
+          <div class="meta-line inp-meta-line" style="gap:8px">
+            <span>الإعدادات:</span>
+            <span><strong class="tabular">${p.settings.fps} fps</strong></span>
+            <span>·</span>
+            <span><strong class="mono">${esc(p.settings.resolution)}</strong></span>
+            <span>·</span>
+            <span><strong>${esc(RESOURCE_MODES[p.settings.resource_mode || "light"] || "خفيف")}</strong></span>
+            <span>·</span>
+            <span>مدة الحركة <strong class="mono">${Number(p.settings.default_motion_duration ?? 3.5).toFixed(1)}s</strong></span>
+            <span>·</span>
+            <span><strong>${esc(bgLabel)}</strong></span>
+          </div>
+          <button class="btn btn-sm inp-v2-btn" id="btn-inputs-settings">تعديل</button>
+        </div>
+
+        <div id="inputs-missing-callout">
+          ${state.inputsMissingList ? `
+            <div class="alert alert-warning inp-alert-xs">
+              <div>
+                <strong>ينقص لبدء التشغيل التلقائي:</strong>
+                <span style="margin-inline-start:6px">${esc(state.inputsMissingList.join("، "))}</span>
+              </div>
+            </div>
+          ` : ""}
+        </div>
+
+        <!-- Action Footer -->
+        <div class="inp-v2-footer">
+          <button class="btn inp-v2-footer-sec" id="btn-manual-match">مطابقة ومراجعة نقاط القص</button>
+          <button class="btn btn-primary inp-v2-footer-pri" id="btn-auto-run">ابدأ التشغيل التلقائي</button>
+        </div>
       </div>
     `;
 
-    // Bind waveform on audio card
+    // Bind inline waveform + play/pause button on audio card
     if (hasAudio) {
       const aEl = document.getElementById("inputs-audio-player");
+      const playBtn = document.getElementById("inp-audio-play-btn");
+      const playIcon = document.getElementById("inp-play-icon");
+      const timerEl = document.getElementById("inp-audio-timer");
+      const durStr = fmtDur(p.audio_duration);
+      const setPlayUi = (playing) => {
+        if (!playIcon) return;
+        playIcon.innerHTML = playing
+          ? `<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>`
+          : `<polygon points="6 4 20 12 6 20 6 4"/>`;
+      };
+      if (playBtn && aEl) {
+        playBtn.onclick = () => {
+          if (aEl.paused) aEl.play().catch(() => {});
+          else aEl.pause();
+        };
+        aEl.addEventListener("play", () => setPlayUi(true));
+        aEl.addEventListener("pause", () => setPlayUi(false));
+        aEl.addEventListener("ended", () => setPlayUi(false));
+        aEl.addEventListener("timeupdate", () => {
+          if (timerEl) timerEl.textContent = `${fmtDur(aEl.currentTime || 0)} / ${fmtDur(aEl.duration || p.audio_duration)}`;
+        });
+        aEl.addEventListener("loadedmetadata", () => {
+          if (timerEl && aEl.duration) timerEl.textContent = `0:00 / ${fmtDur(aEl.duration)}`;
+        });
+      }
       bindWaveform("inputs-waveform-canvas", aEl, `/api/projects/${p.id}/audio`);
+      void durStr;
     }
 
     // Bind problem report inside unknown_format card if present
@@ -1190,6 +1250,29 @@
 
     document.getElementById("btn-inputs-settings").onclick = openSettingsModal;
     document.getElementById("btn-inputs-cuts-screen").onclick = () => navigate("cuts");
+    const exitInlineBtn = document.getElementById("btn-exit-project-inline");
+    if (exitInlineBtn) {
+      exitInlineBtn.onclick = () => {
+        const topExit = document.getElementById("btn-exit-project");
+        if (topExit) topExit.click();
+      };
+    }
+
+    const showTrBtn = document.getElementById("btn-show-tr-box");
+    if (showTrBtn) {
+      showTrBtn.onclick = () => {
+        state.showTranslatedScriptBox = true;
+        render();
+        setTimeout(() => document.getElementById("translated-raw-text-input")?.focus(), 20);
+      };
+    }
+    const hideTrBtn = document.getElementById("btn-hide-tr-box");
+    if (hideTrBtn) {
+      hideTrBtn.onclick = () => {
+        state.showTranslatedScriptBox = false;
+        render();
+      };
+    }
 
     // Editable Project Name
     const nameInp = document.getElementById("proj-name-input");
@@ -1359,29 +1442,93 @@
       }
     };
 
+    const trScriptFileInput = document.getElementById("translated-script-txt-input");
+    if (trScriptFileInput) {
+      trScriptFileInput.onchange = async (e) => {
+        const f = e.target.files[0];
+        if (!f) return;
+        const fd = new FormData();
+        fd.append("file", f);
+        try {
+          const res = await api(`/api/projects/${p.id}/import-translated-script-file`, { method: "POST", body: fd });
+          state.project = res.project;
+          if (res.scene_translations?.items) {
+            state.sceneTranslations = res.scene_translations.items;
+          }
+          markSaved();
+          toast(`تم تحميل ${res.segments.length} سطر مترجم وربطها بمرحلة الحركة ✓`, "success");
+          render();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      };
+    }
+
+    const updateScriptMatchUI = (origSegs, trSegs) => {
+      const cntOrig = document.getElementById("parsed-seg-count");
+      if (cntOrig) cntOrig.textContent = `${origSegs.length} مقطع`;
+      const cntTr = document.getElementById("parsed-tr-count");
+      if (cntTr) {
+        if (trSegs.length) {
+          cntTr.textContent = `${trSegs.length} مترجم`;
+          cntTr.classList.remove("hidden");
+        } else {
+          cntTr.classList.add("hidden");
+        }
+      }
+      const hintEl = document.getElementById("script-match-hint");
+      if (hintEl) hintEl.textContent = trSegs.length ? computeScriptMatchSummary(origSegs, trSegs).hint : "";
+    };
+
     let parseTimer = null;
     const rawTextEl = document.getElementById("raw-text-input");
+    const trRawTextEl = document.getElementById("translated-raw-text-input");
     rawTextEl.oninput = () => {
       state.project.raw_text = rawTextEl.value;
+      const curTrSegs = parseNumberedPreviewClient(trRawTextEl ? trRawTextEl.value : "").segments || [];
       clearTimeout(parseTimer);
       parseTimer = setTimeout(async () => {
         try {
           const res = await apiJson(`/api/projects/${p.id}/parse-text`, "POST", { raw_text: rawTextEl.value });
           state.parsedPreview = res;
           markSaved();
-          document.getElementById("parsed-seg-count").textContent = `${res.segments.length} مقطع`;
+          updateScriptMatchUI(res.segments || [], curTrSegs);
           document.getElementById("text-warnings-box").innerHTML = (res.warnings || [])
-            .map((w) => `<div class="alert alert-warning" style="margin-bottom:6px">${esc(w)}</div>`)
+            .map((w) => `<div class="alert alert-warning inp-alert-xs">${esc(w)}</div>`)
             .join("");
-          const trPreviewBox = document.getElementById("inputs-translation-preview");
-          if (trPreviewBox) {
-            trPreviewBox.innerHTML = renderInputsTranslationPreviewHtml(res.segments || []);
-          }
         } catch {
           // ignore typing transient
         }
       }, 320);
     };
+
+    let trParseTimer = null;
+    if (trRawTextEl) {
+      trRawTextEl.oninput = () => {
+        const val = trRawTextEl.value;
+        state.project.translated_raw_text = val;
+        const origSegs = parseNumberedPreviewClient(rawTextEl.value).segments || [];
+        const localTrSegs = parseNumberedPreviewClient(val).segments || [];
+        updateScriptMatchUI(origSegs, localTrSegs);
+        clearTimeout(trParseTimer);
+        trParseTimer = setTimeout(async () => {
+          try {
+            const res = await apiJson(`/api/projects/${p.id}/parse-translated-text`, "POST", {
+              translated_raw_text: val,
+              raw_text: rawTextEl.value,
+            });
+            if (res.project) state.project = res.project;
+            if (res.scene_translations?.items) {
+              state.sceneTranslations = res.scene_translations.items;
+            }
+            markSaved();
+            updateScriptMatchUI(origSegs, res.segments || []);
+          } catch {
+            // ignore typing transient
+          }
+        }, 380);
+      };
+    }
 
     const trScriptBtn = document.getElementById("btn-translate-script");
     if (trScriptBtn) {
@@ -2042,6 +2189,55 @@
     return getImageItems();
   }
 
+  function formatTranslationsAsNumberedText(items, segs) {
+    const map = items && typeof items === "object" ? items : {};
+    const keys = Object.keys(map);
+    if (!keys.length) return "";
+    const lines = [];
+    const seen = new Set();
+    if (Array.isArray(segs) && segs.length) {
+      for (const s of segs) {
+        const sid = String(s.id);
+        const entry = map[sid];
+        if (entry && entry.ar) {
+          lines.push(`${sid}. ${String(entry.ar).trim()}`);
+          seen.add(sid);
+        }
+      }
+    }
+    const rest = keys
+      .filter((k) => !seen.has(k))
+      .sort((a, b) => (Number(a) || 0) - (Number(b) || 0));
+    for (const sid of rest) {
+      const entry = map[sid];
+      if (entry && entry.ar) {
+        lines.push(`${sid}. ${String(entry.ar).trim()}`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  function computeScriptMatchSummary(origSegs, trSegs) {
+    const origIds = new Set((origSegs || []).map((s) => Number(s.id)));
+    const trIds = new Set((trSegs || []).map((s) => Number(s.id)));
+    if (!trIds.size) {
+      return { matched: 0, missing: 0, extra: 0, hint: "الأصلي أساسي · المترجم اختياري ويظهر في مرحلة الحركة" };
+    }
+    let matched = 0;
+    for (const id of origIds) {
+      if (trIds.has(id)) matched += 1;
+    }
+    const missing = Math.max(0, origIds.size - matched);
+    const extra = Math.max(0, trIds.size - matched);
+    if (origIds.size && missing === 0 && extra === 0) {
+      return { matched, missing, extra, hint: `متطابق بالكامل ✓ (${matched}/${origIds.size}) — مربوط بمرحلة الحركة` };
+    }
+    const parts = [`مطابق ${matched}`];
+    if (missing) parts.push(`ناقص ${missing}`);
+    if (extra) parts.push(`زيادة ${extra}`);
+    return { matched, missing, extra, hint: `${parts.join(" · ")} (اختياري)` };
+  }
+
   function getMotionSceneCaptionLines(segId) {
     const seg = (state.cuts?.segments || []).find((s) => Number(s.id) === Number(segId));
     const item = (state.timeline?.items || []).find((it) => Number(it.segment_id) === Number(segId));
@@ -2052,8 +2248,8 @@
     let arLine = "";
     let origLine = "";
 
-    if (cached && (cached.source === rawSrc || !rawSrc)) {
-      arLine = cached.ar || (hasArabic ? rawSrc : "");
+    if (cached && cached.ar && (cached.manual || cached.source === rawSrc || !rawSrc)) {
+      arLine = cached.ar;
       origLine = hasArabic ? (cached.en || "") : rawSrc;
     } else if (hasArabic) {
       arLine = rawSrc;
@@ -2070,6 +2266,17 @@
     const box = document.getElementById("motion-scene-caption");
     if (!box) return;
     const { arLine, origLine } = getMotionSceneCaptionLines(segId);
+    const enCol = box.querySelector(".ms2-caption-en");
+    const arCol = box.querySelector(".ms2-caption-ar");
+    if (enCol && arCol) {
+      enCol.innerHTML = origLine
+        ? `<div class="motion-caption-orig">${esc(origLine)}</div>`
+        : `<div class="motion-caption-orig" style="color:var(--text-2)">No source text</div>`;
+      arCol.innerHTML = arLine
+        ? `<div class="motion-caption-ar" dir="auto">${esc(arLine)}</div>`
+        : `<div class="motion-caption-ar ms2-caption-placeholder">الترجمة تظهر هنا (اختياري)...</div>`;
+      return;
+    }
     if (!arLine && !origLine) {
       box.classList.add("hidden");
       box.innerHTML = "";
@@ -2077,7 +2284,7 @@
     }
     box.classList.remove("hidden");
     box.innerHTML = `
-      ${arLine ? `<div class="motion-caption-ar" dir="rtl">${esc(arLine)}</div>` : ""}
+      ${arLine ? `<div class="motion-caption-ar" dir="auto">${esc(arLine)}</div>` : ""}
       ${origLine ? `<div class="motion-caption-orig" dir="auto">${esc(origLine)}</div>` : ""}
     `;
   }
@@ -2095,13 +2302,13 @@
       const sid = String(seg.id);
       const src = String(seg.text || "").trim();
       const tr = (state.sceneTranslations || {})[sid];
-      return tr && tr.ar && (!src || tr.source === src);
+      return tr && tr.ar && (tr.manual || !src || tr.source === src);
     });
     if (!list.length) return "";
     return `
       <div class="inputs-translation-preview">
         <div class="inputs-trans-header">
-          <span>الترجمة العربية الموزّعة على المشاهد (تظهر تلقائياً في استوديو الحركات)</span>
+          <span>الترجمة الموزّعة على المشاهد (تظهر تلقائياً في استوديو الحركات)</span>
           <span class="tabular">${list.length} مشهد</span>
         </div>
         <div class="inputs-trans-list">
@@ -2111,7 +2318,7 @@
               <div class="inputs-trans-item">
                 <span class="inputs-trans-num mono">#${seg.id}</span>
                 <div style="flex:1;min-width:0">
-                  <div class="inputs-trans-ar" dir="rtl">${esc(tr.ar)}</div>
+                  <div class="inputs-trans-ar" dir="auto">${esc(tr.ar)}</div>
                   ${tr.en ? `<div class="inputs-trans-orig" dir="auto">${esc(tr.en)}</div>` : ""}
                 </div>
               </div>
@@ -2129,7 +2336,7 @@
     const rawVal = String(rawEl ? rawEl.value : (p.raw_text || "")).trim();
     const parsed = parseNumberedPreviewClient(rawVal);
     if (!parsed.segments.length && !(state.cuts?.segments || []).length) {
-      toast("أدخل النص المرقّم (1. ... 2. ...) أولاً ثم اضغط ترجمة النص.", "error");
+      toast("أدخل النص المرقّم الأصلي (1. ... 2. ...) أولاً ثم اضغط ترجمة النص.", "error");
       return;
     }
 
@@ -2137,7 +2344,7 @@
     state.sceneTranslationsLoading = true;
     if (btn) {
       btn.disabled = true;
-      btn.textContent = "جاري ترجمة النص بالكامل...";
+      btn.textContent = "جاري الترجمة...";
     }
 
     try {
@@ -2154,14 +2361,20 @@
         toast(data?.error || "تعذر ترجمة النص عبر الذكاء الاصطناعي.", "error");
         return;
       }
-      const trPreviewBox = document.getElementById("inputs-translation-preview");
-      if (trPreviewBox) {
-        const previewSegs = parsed.segments.length ? parsed.segments : (state.cuts?.segments || []);
-        trPreviewBox.innerHTML = renderInputsTranslationPreviewHtml(previewSegs);
+      const nextTrText = typeof data.translated_raw_text === "string" && data.translated_raw_text
+        ? data.translated_raw_text
+        : formatTranslationsAsNumberedText(state.sceneTranslations, parsed.segments.length ? parsed.segments : (state.cuts?.segments || []));
+      state.project.translated_raw_text = nextTrText;
+      state.showTranslatedScriptBox = Boolean(nextTrText.trim());
+      if (state.view === "inputs") {
+        render();
+      } else {
+        const trEl = document.getElementById("translated-raw-text-input");
+        if (trEl) trEl.value = nextTrText;
       }
       const tCount = Number(data.translated_count || 0);
       if (tCount > 0) {
-        toast(`تمت ترجمة النص بالكامل وتوزيعه على ${tCount} مشهد بنقرة واحدة ✓`, "success");
+        toast(`تمت ترجمة النص بالكامل وتعبئة خانة المترجم (${tCount} مشهد) ✓`, "success");
       } else if (data.skipped_arabic) {
         toast("النص بالكامل باللغة العربية بالفعل ✓", "info");
       } else {
@@ -2174,7 +2387,7 @@
       const b = document.getElementById("btn-translate-script");
       if (b) {
         b.disabled = false;
-        b.textContent = "ترجمة النص";
+        b.textContent = "ترجمة النص بالـ AI";
       }
     }
   }
@@ -2256,6 +2469,8 @@
     let draftProvider = savedAi.provider === "freellm" ? "freellm" : "gemini";
     let draftBaseUrl = savedAi.base_url || "http://127.0.0.1:31415/v1";
     let draftKeyInput = "";
+    let draftEditingKey = !savedAi.has_api_key;
+    let draftShowKey = false;
     let draftConnected = Boolean(savedAi.connected);
     let draftTestMsg = null;
 
@@ -2295,17 +2510,31 @@
             <div>
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
                 <label class="field-label" style="margin:0">${draftProvider === "freellm" ? "مفتاح API (اختياري لـ FreeLLM)" : "مفتاح Google AI Studio API"}</label>
-                ${hasSavedKey ? `<span class="badge badge-ok" style="font-size:11px;direction:ltr">محفوظ: ${esc(maskedSavedKey || "••••")}</span>` : `<span class="field-hint" style="margin:0;font-size:11px">لا يوجد مفتاح محفوظ</span>`}
+                ${hasSavedKey ? `<span class="badge badge-ok" style="font-size:11px">محفوظ بشكل دائم ✓</span>` : `<span class="field-hint" style="margin:0;font-size:11px">لا يوجد مفتاح محفوظ</span>`}
               </div>
-              <input
-                type="password"
-                class="input mono"
-                dir="ltr"
-                id="ms2-ai-key-input"
-                value="${esc(draftKeyInput)}"
-                placeholder="${hasSavedKey ? "اتركه فارغاً للإبقاء على المفتاح المحفوظ، أو الصق مفتاحاً جديداً" : (draftProvider === "freellm" ? "اختياري إذا كان السيرفر المحلي بدون مفتاح" : "AIza...")}"
-                autocomplete="new-password"
-              />
+              ${hasSavedKey && !draftEditingKey ? `
+                <div class="saved-key-box" dir="ltr">
+                  <span class="saved-key-mask mono">${esc(maskedSavedKey || "••••••••")}</span>
+                  <div class="saved-key-actions" dir="rtl">
+                    <button type="button" class="btn btn-sm inp-v2-btn" id="ms2-ai-change-key">تغيير</button>
+                    <button type="button" class="btn btn-sm btn-ghost inp-v2-btn" id="ms2-ai-delete-key">حذف</button>
+                  </div>
+                </div>
+              ` : `
+                <div class="key-input-row" dir="ltr">
+                  <input
+                    type="${draftShowKey ? "text" : "password"}"
+                    class="input mono"
+                    dir="ltr"
+                    id="ms2-ai-key-input"
+                    value="${esc(draftKeyInput)}"
+                    placeholder="${draftProvider === "freellm" ? "اختياري إذا كان السيرفر المحلي بدون مفتاح" : "AIza..."}"
+                    autocomplete="new-password"
+                  />
+                  <button type="button" class="btn btn-sm inp-v2-btn" id="ms2-ai-toggle-show" title="إظهار أو إخفاء">${draftShowKey ? "إخفاء" : "إظهار"}</button>
+                  ${hasSavedKey ? `<button type="button" class="btn btn-sm btn-ghost inp-v2-btn" id="ms2-ai-cancel-key">إلغاء</button>` : ""}
+                </div>
+              `}
             </div>
 
             ${draftProvider === "freellm" ? `
@@ -2387,6 +2616,44 @@
       });
       document.getElementById("ms2-ai-key-input")?.addEventListener("input", (ev) => { draftKeyInput = ev.target.value; });
       document.getElementById("ms2-ai-base-url")?.addEventListener("input", (ev) => { draftBaseUrl = ev.target.value; });
+      document.getElementById("ms2-ai-change-key")?.addEventListener("click", () => {
+        draftEditingKey = true;
+        draftKeyInput = "";
+        renderModalBody();
+        setTimeout(() => document.getElementById("ms2-ai-key-input")?.focus(), 20);
+      });
+      document.getElementById("ms2-ai-cancel-key")?.addEventListener("click", () => {
+        draftEditingKey = false;
+        draftKeyInput = "";
+        draftShowKey = false;
+        renderModalBody();
+      });
+      document.getElementById("ms2-ai-toggle-show")?.addEventListener("click", () => {
+        syncDraftFromDom();
+        draftShowKey = !draftShowKey;
+        renderModalBody();
+      });
+      document.getElementById("ms2-ai-delete-key")?.addEventListener("click", async () => {
+        try {
+          const res = await fetch("/api/sfx-ai/save", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ provider: draftProvider, base_url: draftBaseUrl, clear_api_key: true, connected: false }),
+          });
+          const data = await res.json().catch(() => null);
+          if (res.ok && data?.ai_sfx) {
+            if (!state.globalSettings) state.globalSettings = {};
+            state.globalSettings.ai_sfx = data.ai_sfx;
+          }
+          draftKeyInput = "";
+          draftEditingKey = true;
+          draftConnected = false;
+          draftTestMsg = { ok: true, text: "تم حذف المفتاح المحفوظ." };
+          renderModalBody();
+        } catch {
+          toast("تعذر حذف المفتاح حالياً.", "error");
+        }
+      });
 
       const testBtn = document.getElementById("ms2-ai-test-btn");
       if (testBtn) {
@@ -2427,6 +2694,7 @@
       if (saveBtn) {
         saveBtn.onclick = async () => {
           syncDraftFromDom();
+          const newKeyTyped = draftKeyInput.trim();
           saveBtn.disabled = true;
           saveBtn.textContent = "جاري الحفظ...";
           try {
@@ -2436,7 +2704,7 @@
               body: JSON.stringify({
                 provider: draftProvider,
                 base_url: draftBaseUrl || "http://127.0.0.1:31415/v1",
-                api_key: draftKeyInput.trim() || "__KEEP__",
+                api_key: newKeyTyped || "__KEEP__",
                 connected: draftConnected,
               }),
             });
@@ -2451,10 +2719,18 @@
               provider: draftProvider,
               base_url: draftBaseUrl,
               connected: draftConnected,
-              has_api_key: Boolean(draftKeyInput.trim() || aiCfg.has_api_key),
+              has_api_key: Boolean(newKeyTyped || aiCfg.has_api_key),
+              api_key_masked: aiCfg.api_key_masked || (newKeyTyped ? `••••••••${newKeyTyped.slice(-4)}` : ""),
             };
             draftKeyInput = "";
-            draftTestMsg = { ok: true, text: "تم حفظ الاتصال والمفتاح بشكل دائم ✓" };
+            draftShowKey = false;
+            draftEditingKey = !state.globalSettings.ai_sfx.has_api_key;
+            draftTestMsg = {
+              ok: true,
+              text: state.globalSettings.ai_sfx.has_api_key
+                ? `تم حفظ المفتاح (${state.globalSettings.ai_sfx.api_key_masked || "محفوظ"}) والإعدادات بشكل دائم ✓`
+                : "تم حفظ إعدادات الاتصال بشكل دائم ✓",
+            };
             toast("تم حفظ إعدادات الـ AI المشتركة بشكل دائم ✓", "success");
             render();
             renderModalBody();
@@ -3018,8 +3294,8 @@
               <div class="ms2-caption-col ms2-caption-en" dir="ltr">
                 ${capLines.origLine ? `<div class="motion-caption-orig">${esc(capLines.origLine)}</div>` : `<div class="motion-caption-orig" style="color:var(--text-2)">No source text</div>`}
               </div>
-              <div class="ms2-caption-col ms2-caption-ar" dir="rtl">
-                ${capLines.arLine ? `<div class="motion-caption-ar">${esc(capLines.arLine)}</div>` : `<div class="motion-caption-ar ms2-caption-placeholder">الترجمة العربية تظهر هنا...</div>`}
+              <div class="ms2-caption-col ms2-caption-ar" dir="auto">
+                ${capLines.arLine ? `<div class="motion-caption-ar" dir="auto">${esc(capLines.arLine)}</div>` : `<div class="motion-caption-ar ms2-caption-placeholder">الترجمة تظهر هنا (اختياري)...</div>`}
               </div>
             </div>
           </div>
@@ -4014,9 +4290,23 @@
               <div>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
                   <label class="field-label" style="margin:0">${aiProvider === "freellm" ? "مفتاح API (اختياري لـ FreeLLM)" : "مفتاح Google AI Studio API"}</label>
-                  ${hasSavedAiKey ? `<span class="badge badge-ok" style="font-size:11px;direction:ltr">محفوظ: ${esc(maskedSavedAiKey || "••••")}</span>` : `<span class="field-hint" style="margin:0;font-size:11px">لا يوجد مفتاح محفوظ</span>`}
+                  ${hasSavedAiKey ? `<span class="badge badge-ok" style="font-size:11px">محفوظ بشكل دائم ✓</span>` : `<span class="field-hint" style="margin:0;font-size:11px">لا يوجد مفتاح محفوظ</span>`}
                 </div>
-                <input type="password" class="input mono" dir="ltr" id="sfx-ai-key-input" value="" placeholder="${hasSavedAiKey ? "اتركه فارغاً للإبقاء على المفتاح المحفوظ" : (aiProvider === "freellm" ? "اختياري للسيرفر المحلي" : "AIza...")}" autocomplete="new-password" />
+                ${hasSavedAiKey && !state.sfxEditingAiKey ? `
+                  <div class="saved-key-box" dir="ltr">
+                    <span class="saved-key-mask mono">${esc(maskedSavedAiKey || "••••••••")}</span>
+                    <div class="saved-key-actions" dir="rtl">
+                      <button type="button" class="btn btn-sm inp-v2-btn" id="btn-sfx-ai-change-key">تغيير</button>
+                      <button type="button" class="btn btn-sm btn-ghost inp-v2-btn" id="btn-sfx-ai-delete-key">حذف</button>
+                    </div>
+                  </div>
+                  <input type="hidden" id="sfx-ai-key-input" value="" />
+                ` : `
+                  <div class="key-input-row" dir="ltr">
+                    <input type="password" class="input mono" dir="ltr" id="sfx-ai-key-input" value="" placeholder="${aiProvider === "freellm" ? "اختياري للسيرفر المحلي" : "AIza..."}" autocomplete="new-password" />
+                    ${hasSavedAiKey ? `<button type="button" class="btn btn-sm btn-ghost inp-v2-btn" id="btn-sfx-ai-cancel-key">إلغاء</button>` : ""}
+                  </div>
+                `}
               </div>
 
               ${aiProvider === "freellm" ? `
@@ -4419,6 +4709,33 @@
       renderSfx(outlet);
     };
 
+    document.getElementById("btn-sfx-ai-change-key")?.addEventListener("click", () => {
+      state.sfxEditingAiKey = true;
+      renderSfx(outlet);
+      setTimeout(() => document.getElementById("sfx-ai-key-input")?.focus(), 20);
+    });
+    document.getElementById("btn-sfx-ai-cancel-key")?.addEventListener("click", () => {
+      state.sfxEditingAiKey = false;
+      renderSfx(outlet);
+    });
+    document.getElementById("btn-sfx-ai-delete-key")?.addEventListener("click", async () => {
+      try {
+        const res = await apiJson("/api/sfx-ai/save", "POST", {
+          provider: aiProvider,
+          base_url: document.getElementById("sfx-ai-base-url")?.value.trim() || aiBaseUrl,
+          clear_api_key: true,
+          connected: false,
+        });
+        if (!state.globalSettings) state.globalSettings = {};
+        state.globalSettings.ai_sfx = res.ai_sfx;
+        state.sfxEditingAiKey = true;
+        state.sfxAiTestResult = { ok: true, connected: false, message: "تم حذف المفتاح المحفوظ." };
+        renderSfx(outlet);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
     // Explicit Persistent Save
     document.getElementById("btn-sfx-ai-save").onclick = async () => {
       const keyVal = document.getElementById("sfx-ai-key-input").value.trim();
@@ -4432,7 +4749,14 @@
         });
         if (!state.globalSettings) state.globalSettings = {};
         state.globalSettings.ai_sfx = res.ai_sfx;
-        state.sfxAiTestResult = { ok: true, connected: Boolean(res.ai_sfx?.connected), message: res.message || "تم الحفظ بشكل دائم ✓" };
+        state.sfxEditingAiKey = !res.ai_sfx?.has_api_key;
+        state.sfxAiTestResult = {
+          ok: true,
+          connected: Boolean(res.ai_sfx?.connected),
+          message: res.ai_sfx?.has_api_key
+            ? `تم حفظ المفتاح (${res.ai_sfx.api_key_masked || "محفوظ"}) بشكل دائم ✓`
+            : (res.message || "تم الحفظ بشكل دائم ✓"),
+        };
         toast(res.message || "تم حفظ الاتصال والمفتاح بشكل دائم ✓", "success");
       } catch (err) {
         toast(err.message, "error");
@@ -4939,6 +5263,64 @@
     }
   }
 
+  function updateReadyBadge(staged, remoteVersion) {
+    const badge = document.getElementById("btn-update-badge");
+    if (!badge) return;
+    if (staged && staged.new_version) {
+      badge.textContent = `تحديث جاهز للتطبيق — ${staged.new_version}`;
+      badge.classList.remove("hidden");
+    } else if (remoteVersion) {
+      badge.textContent = `تحديث متاح — ${remoteVersion}`;
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+  }
+
+  function saveUiSnapshotBeforeUpdate() {
+    try {
+      sessionStorage.setItem(
+        "autocut_post_update_ui",
+        JSON.stringify({
+          projectId: state.project?.id || null,
+          view: state.view || "home",
+          motionCurrentSegId: state.motionCurrentSegId || null,
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  async function clearBrowserCachesAndRefresh(targetVersion) {
+    try {
+      if (navigator.serviceWorker) {
+        if (navigator.serviceWorker.controller) {
+          navigator.serviceWorker.controller.postMessage({ type: "CLEAR_CACHE" });
+        }
+        const regs = await navigator.serviceWorker.getRegistrations();
+        regs.forEach((reg) => {
+          reg.active?.postMessage({ type: "CLEAR_CACHE" });
+          reg.waiting?.postMessage({ type: "CLEAR_CACHE" });
+        });
+      }
+    } catch {
+      // ignore SW errors
+    }
+    try {
+      if (window.caches?.keys) {
+        const keys = await window.caches.keys();
+        await Promise.all(keys.map((k) => window.caches.delete(k)));
+      }
+    } catch {
+      // ignore cache API errors
+    }
+    const qs = new URLSearchParams();
+    if (targetVersion) qs.set("v", String(targetVersion));
+    qs.set("r", String(Date.now()));
+    window.location.replace(`/?${qs.toString()}`);
+  }
+
   async function checkUpdatesOnStartup() {
     try {
       const gs = await fetch("/api/settings/global").then((r) => r.json());
@@ -4948,45 +5330,62 @@
           applyTheme(gs.defaults.theme, false);
         }
       }
+      if (state.stagedUpdate?.new_version) {
+        updateReadyBadge(state.stagedUpdate);
+        return;
+      }
       const src = gs?.update_source || {};
       if (src.check_on_startup === false || !src.repo) return;
 
       const chk = await fetch("/api/updates/check").then((r) => r.json());
       if (chk?.ok && chk.update_available && chk.remote_version) {
-        const badge = document.getElementById("btn-update-badge");
-        if (badge) {
-          badge.textContent = `تحديث متاح — ${chk.remote_version}`;
-          badge.classList.remove("hidden");
-        }
+        updateReadyBadge(null, chk.remote_version);
       }
     } catch {
       // ignore offline
     }
   }
 
-  function waitForServerRestartAndReload(messageEl) {
+  function waitForServerRestartAndReload(messageEl, oldBootId, targetVersion) {
     if (messageEl) {
-      messageEl.textContent = "جاري تطبيق التحديث وإعادة تشغيل AutoCut...";
+      messageEl.textContent = "جاري تطبيق التحديث وتحديث الصفحة تلقائياً...";
     }
     const started = Date.now();
+    let sawRestartGap = false;
+    let done = false;
     const timer = setInterval(async () => {
+      if (done) return;
       if (Date.now() - started > 90000) {
         clearInterval(timer);
         if (messageEl) {
-          messageEl.textContent = "استغرقت إعادة التشغيل وقتاً أطول من المعتاد — حدّث الصفحة يدوياً.";
+          messageEl.textContent = "استغرق التحديث وقتاً أطول من المعتاد — حدّث الصفحة يدوياً.";
         }
         return;
       }
       try {
-        const res = await fetch("/api/health", { cache: "no-store" });
-        if (res.ok) {
+        const res = await fetch(`/api/health?t=${Date.now()}`, { cache: "no-store" });
+        if (!res.ok) {
+          sawRestartGap = true;
+          return;
+        }
+        const data = await res.json().catch(() => null);
+        const bootChanged = Boolean(oldBootId && data?.boot_id && data.boot_id !== oldBootId);
+        const versionMatched = Boolean(
+          !oldBootId && targetVersion && data?.version === targetVersion && Date.now() - started > 1200
+        );
+        const restartedFallback = Boolean(!oldBootId && !targetVersion && sawRestartGap);
+        if (bootChanged || versionMatched || restartedFallback) {
+          done = true;
           clearInterval(timer);
-          window.location.reload();
+          if (messageEl) {
+            messageEl.textContent = "تم تطبيق التحديث ✓ جاري تحديث الواجهة...";
+          }
+          await clearBrowserCachesAndRefresh(targetVersion || data?.version || "");
         }
       } catch {
-        // restarting
+        sawRestartGap = true;
       }
-    }, 900);
+    }, 700);
   }
 
   function fmtBytesMb(bytes) {
@@ -4998,12 +5397,15 @@
 
   async function refreshUpdateModalData() {
     try {
-      const [gs, bk] = await Promise.all([
+      const [gs, bk, st] = await Promise.all([
         api("/api/settings/global"),
         api("/api/updates/backups"),
+        api("/api/updates/staged").catch(() => ({ staged: state.stagedUpdate })),
       ]);
       state.globalSettings = gs;
       state.backups = bk.backups || [];
+      state.stagedUpdate = st?.staged || null;
+      updateReadyBadge(state.stagedUpdate);
     } catch {
       // ignore
     }
@@ -5017,7 +5419,7 @@
 
   function renderUpdatesModal() {
     const tab = state.updateModalTab || "updates";
-    const curVer = state.health?.version || state.globalSettings?.version || "1.2.0";
+    const curVer = state.health?.version || state.globalSettings?.version || "1.4.6";
     const src = state.globalSettings?.update_source || {
       repo: "",
       branch: "main",
@@ -5031,6 +5433,7 @@
     if (tab === "updates") {
       const plan = state.updatePlan;
       const job = state.updateJob;
+      const staged = state.stagedUpdate;
       let planHtml = "";
 
       if (job) {
@@ -5048,11 +5451,50 @@
               <span class="mono">${fmtBytesMb(job.bytes_downloaded)} / ${fmtBytesMb(job.total_bytes)}</span>
               <span class="mono">${Number(job.speed_mb_s || 0).toFixed(2)} MB/s</span>
             </div>
-            ${!job.restarting && job.status === "running" ? `
+            ${job.status === "running" ? `
               <div style="margin-top:12px;display:flex;justify-content:flex-end">
                 <button class="btn btn-sm btn-danger" id="upd-cancel-dl-btn">إلغاء التنزيل</button>
               </div>
             ` : ""}
+          </div>
+        `;
+      } else if (staged) {
+        const stagedCl = Array.isArray(staged.changelog) ? staged.changelog : [];
+        const fileCount = Number(staged.download_count ?? staged.file_count ?? 0);
+        const delCount = Number(staged.delete_count || 0);
+        planHtml = `
+          <div class="update-summary-box" id="upd-staged-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+              <div>
+                <strong style="font-size:15px">تم تنزيل التحديث (<span class="mono">${esc(staged.old_version || curVer)}</span> ← <span class="mono">${esc(staged.new_version)}</span>) وجاهز للتطبيق ✓</strong>
+                <div class="field-hint" id="upd-job-msg" style="margin-top:4px">
+                  ${staged.frontend_only
+                    ? "تحديث واجهة سريع: يُطبّق فوراً بعمل Refresh فقط مع الحفاظ الكامل على مشاريعك وإعداداتك."
+                    : "يتم تطبيق الملفات وتحديث الصفحة تلقائياً مع الحفاظ الكامل على مشاريعك ومفاتيح الـ AI."}
+                </div>
+              </div>
+              <span class="conf-badge conf-high tabular">جاهز للتطبيق</span>
+            </div>
+
+            ${(fileCount || delCount) ? `
+              <div class="meta-line" style="margin-top:10px">
+                <span>ملفات جاهزة: <strong class="tabular">${fileCount}</strong></span>
+                ${delCount ? `<span>·</span><span>حذف ملفات قديمة: <strong class="tabular">${delCount}</strong></span>` : ""}
+                ${staged.total_bytes ? `<span>·</span><span class="mono">${fmtBytesMb(staged.total_bytes)}</span>` : ""}
+              </div>
+            ` : ""}
+
+            ${stagedCl.length ? `
+              <div style="margin-top:12px">
+                <div class="field-label" style="margin-bottom:4px">ملخص التغييرات:</div>
+                <ul class="update-list">${stagedCl.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
+              </div>
+            ` : ""}
+
+            <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
+              <button class="btn" id="upd-discard-staged-btn">إلغاء التنزيل</button>
+              <button class="btn btn-primary" id="upd-apply-staged-btn">تطبيق التحديث</button>
+            </div>
           </div>
         `;
       } else if (state.updatePlanError) {
@@ -5099,7 +5541,7 @@
             ${hasChanges ? `
               <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:16px">
                 <button class="btn" id="upd-cancel-plan-btn">إلغاء</button>
-                <button class="btn btn-primary" id="upd-apply-btn">تحديث الآن</button>
+                <button class="btn btn-primary" id="upd-apply-btn">تنزيل التحديث</button>
               </div>
             ` : ""}
           </div>
@@ -5209,7 +5651,7 @@
           <label class="field-label" for="local-folder-path">2) أو من مسار مجلد محلي</label>
           <div style="display:flex;gap:8px">
             <input class="input mono" style="direction:ltr;text-align:left" id="local-folder-path" placeholder="C:\\Downloads\\autocut-update" />
-            <button class="btn btn-primary" id="local-folder-apply-btn">تطبيق التحديث</button>
+            <button class="btn btn-primary" id="local-folder-apply-btn">تجهيز التحديث</button>
           </div>
         </div>
         <div id="local-upd-status" class="field-hint"></div>
@@ -5251,6 +5693,10 @@
       const checkBtn = document.getElementById("upd-check-btn");
       if (checkBtn) {
         checkBtn.onclick = async () => {
+          if (state.stagedUpdate) {
+            toast("يوجد تحديث منزّل جاهز — اضغط «تطبيق التحديث» أو «إلغاء التنزيل» أولاً.", "info");
+            return;
+          }
           checkBtn.disabled = true;
           checkBtn.textContent = "جاري الفحص...";
           state.updatePlanError = null;
@@ -5273,12 +5719,56 @@
         };
       }
 
+      const discardStagedBtn = document.getElementById("upd-discard-staged-btn");
+      if (discardStagedBtn) {
+        discardStagedBtn.onclick = async () => {
+          discardStagedBtn.disabled = true;
+          try {
+            await apiJson("/api/updates/discard-staged", "POST", {});
+            state.stagedUpdate = null;
+            updateReadyBadge(null);
+            toast("تم إلغاء التحديث المنزّل.", "info");
+            renderUpdatesModal();
+          } catch (err) {
+            toast(err.message, "error");
+            discardStagedBtn.disabled = false;
+          }
+        };
+      }
+
+      const applyStagedBtn = document.getElementById("upd-apply-staged-btn");
+      if (applyStagedBtn) {
+        applyStagedBtn.onclick = async () => {
+          applyStagedBtn.disabled = true;
+          if (discardStagedBtn) discardStagedBtn.disabled = true;
+          applyStagedBtn.textContent = "جاري التطبيق...";
+          const msgEl = document.getElementById("upd-job-msg");
+          if (msgEl) msgEl.textContent = "جاري تطبيق ملفات التحديث مع الحفاظ الكامل على مشاريعك وإعداداتك...";
+          saveUiSnapshotBeforeUpdate();
+          try {
+            const res = await apiJson("/api/updates/apply-staged", "POST", {});
+            if (res.mode === "refresh") {
+              toast("تم تطبيق التحديث بنجاح ✓ جاري تحديث الواجهة...", "success");
+              if (msgEl) msgEl.textContent = "تم تطبيق التحديث ✓ جاري تحديث الواجهة...";
+              setTimeout(() => clearBrowserCachesAndRefresh(res.new_version), 250);
+            } else {
+              waitForServerRestartAndReload(msgEl, res.old_boot_id, res.new_version);
+            }
+          } catch (err) {
+            toast(err.message, "error");
+            applyStagedBtn.disabled = false;
+            if (discardStagedBtn) discardStagedBtn.disabled = false;
+            applyStagedBtn.textContent = "تطبيق التحديث";
+          }
+        };
+      }
+
       const applyBtn = document.getElementById("upd-apply-btn");
       if (applyBtn) {
         applyBtn.onclick = async () => {
           applyBtn.disabled = true;
           try {
-            const res = await apiJson("/api/updates/apply", "POST", {});
+            const res = await apiJson("/api/updates/download", "POST", {});
             if (res.already_latest) {
               toast("البرنامج محدّث بالفعل لأحدث إصدار.", "success");
               state.updatePlan = null;
@@ -5300,22 +5790,30 @@
               try {
                 const jr = await api(`/api/jobs/${res.job_id}`);
                 state.updateJob = jr.job;
-                renderUpdatesModal();
-                if (jr.job.status === "done" || jr.job.restarting) {
+                if (jr.job.status === "done") {
                   clearInterval(state.updatePollTimer);
                   state.updatePollTimer = null;
-                  waitForServerRestartAndReload(document.getElementById("upd-job-msg"));
+                  state.stagedUpdate = jr.job.staged || null;
+                  state.updateJob = null;
+                  state.updatePlan = null;
+                  updateReadyBadge(state.stagedUpdate);
+                  toast("تم تنزيل التحديث ✓ — اضغط «تطبيق التحديث» لتفعيله فوراً.", "success");
+                  renderUpdatesModal();
                 } else if (jr.job.status === "error" || jr.job.status === "cancelled") {
                   clearInterval(state.updatePollTimer);
                   state.updatePollTimer = null;
-                  toast(jr.job.error || "توقفت عملية التحديث.", "error");
+                  toast(jr.job.error || "توقفت عملية التنزيل.", "error");
                   state.updateJob = null;
                   renderUpdatesModal();
+                } else {
+                  renderUpdatesModal();
                 }
-              } catch {
+              } catch (err) {
                 clearInterval(state.updatePollTimer);
                 state.updatePollTimer = null;
-                waitForServerRestartAndReload(document.getElementById("upd-job-msg"));
+                state.updateJob = null;
+                toast(err.message || "تعذر متابعة حالة التنزيل.", "error");
+                renderUpdatesModal();
               }
             }, 450);
           } catch (err) {
@@ -5340,12 +5838,13 @@
             "هل تريد استعادة ملفات هذا الإصدار السابق مع الحفاظ التام على جميع مشاريعك؟",
             async () => {
               try {
-                await apiJson("/api/updates/rollback", "POST", { backup_id: bid });
+                saveUiSnapshotBeforeUpdate();
+                const rb = await apiJson("/api/updates/rollback", "POST", { backup_id: bid });
                 openModal(`
                   <div class="modal-header"><h3 style="margin:0">جاري التراجع...</h3></div>
-                  <p id="rb-wait-msg" style="color:var(--text-2)">جاري استعادة النسخة الاحتياطية وإعادة تشغيل AutoCut...</p>
+                  <p id="rb-wait-msg" style="color:var(--text-2)">جاري استعادة النسخة الاحتياطية وتحديث الصفحة...</p>
                 `);
-                waitForServerRestartAndReload(document.getElementById("rb-wait-msg"));
+                waitForServerRestartAndReload(document.getElementById("rb-wait-msg"), rb?.old_boot_id, "");
               } catch (err) {
                 toast(err.message, "error");
               }
@@ -5413,8 +5912,13 @@
         fd.append("file", file);
         statusEl.textContent = "جاري تجهيز الحزمة وفحص البصمات...";
         try {
-          await api("/api/updates/local-zip", { method: "POST", body: fd });
-          waitForServerRestartAndReload(statusEl);
+          const res = await api("/api/updates/local-zip", { method: "POST", body: fd });
+          state.stagedUpdate = res?.staged || null;
+          state.updatePlan = null;
+          state.updateModalTab = "updates";
+          updateReadyBadge(state.stagedUpdate);
+          toast("تم تجهيز التحديث ✓ — اضغط «تطبيق التحديث» لتفعيله فوراً.", "success");
+          renderUpdatesModal();
         } catch (err) {
           statusEl.textContent = "";
           toast(err.message, "error");
@@ -5429,8 +5933,13 @@
         }
         statusEl.textContent = "جاري تجهيز الملفات من المجلد...";
         try {
-          await apiJson("/api/updates/local-folder", "POST", { path });
-          waitForServerRestartAndReload(statusEl);
+          const res = await apiJson("/api/updates/local-folder", "POST", { path });
+          state.stagedUpdate = res?.staged || null;
+          state.updatePlan = null;
+          state.updateModalTab = "updates";
+          updateReadyBadge(state.stagedUpdate);
+          toast("تم تجهيز التحديث ✓ — اضغط «تطبيق التحديث» لتفعيله فوراً.", "success");
+          renderUpdatesModal();
         } catch (err) {
           statusEl.textContent = "";
           toast(err.message, "error");
@@ -5464,13 +5973,40 @@
       };
     });
 
-    document.getElementById("btn-go-home").onclick = () => {
+    const goHome = async () => {
+      if (state.project) {
+        const trEl = document.getElementById("translated-raw-text-input");
+        const rawEl = document.getElementById("raw-text-input");
+        const nameEl = document.getElementById("proj-name-input");
+        const payload = {};
+        if (nameEl && nameEl.value.trim() && nameEl.value.trim() !== state.project.name) {
+          payload.name = nameEl.value.trim();
+        }
+        if (rawEl && rawEl.value !== state.project.raw_text) {
+          payload.raw_text = rawEl.value;
+        }
+        if (trEl && trEl.value !== (state.project.translated_raw_text || "")) {
+          payload.translated_raw_text = trEl.value;
+        }
+        if (Object.keys(payload).length) {
+          try {
+            await apiJson(`/api/projects/${state.project.id}`, "PATCH", payload);
+          } catch {
+            // non-blocking exit save
+          }
+        }
+      }
+      stopLiveMotionPreview();
+      stopSfxPreview();
       state.project = null;
       state.transcript = null;
       state.view = "home";
       updateChrome();
       loadProjects();
     };
+    document.getElementById("btn-go-home").onclick = goHome;
+    const exitProjBtn = document.getElementById("btn-exit-project");
+    if (exitProjBtn) exitProjBtn.onclick = goHome;
 
     document.getElementById("btn-open-settings").onclick = openSettingsModal;
     document.getElementById("btn-open-updates").onclick = () => openUpdatesModal("updates");
@@ -5576,6 +6112,20 @@
 
     await loadHealth();
     await loadProjects();
+    try {
+      const rawSnap = sessionStorage.getItem("autocut_post_update_ui");
+      if (rawSnap) {
+        sessionStorage.removeItem("autocut_post_update_ui");
+        const snap = JSON.parse(rawSnap);
+        if (snap?.projectId && state.projects.some((p) => p.id === snap.projectId)) {
+          await openProject(snap.projectId);
+          if (snap.motionCurrentSegId) state.motionCurrentSegId = snap.motionCurrentSegId;
+          if (snap.view && snap.view !== "home") navigate(snap.view);
+        }
+      }
+    } catch {
+      // ignore snapshot restore errors
+    }
     checkUpdatesOnStartup();
   });
 })();

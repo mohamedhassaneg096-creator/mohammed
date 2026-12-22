@@ -543,8 +543,63 @@ def stage_github_update(
         "total_bytes": int(plan.get("total_bytes") or 0),
     }
     _atomic_write_json(stage_root / "plan.json", plan_meta)
-    _emit("اكتمل التنزيل والتحقق", pct_override=100.0)
+    ready_info = _write_ready_marker(bdir, stage_root, plan_meta)
+    _emit("اكتمل التنزيل والتحقق — جاهز للتطبيق ✓", pct_override=100.0)
     return stage_root
+
+
+def _is_frontend_only(plan_meta: Dict[str, Any]) -> bool:
+    backend_prefixes = ("app/", "migrations/", "launcher.py", "requirements.txt", "install.bat", "run.bat")
+    changed = [str(it.get("relpath") or "") for it in (plan_meta.get("to_download") or [])]
+    changed += [str(p) for p in (plan_meta.get("to_delete") or [])]
+    for rel in changed:
+        norm = rel.replace("\\", "/").lstrip("/")
+        if norm.startswith(backend_prefixes) or norm.endswith(".py") or norm.endswith(".bat"):
+            return False
+    return True
+
+
+def _write_ready_marker(base_dir: Path, stage_root: Path, plan_meta: Dict[str, Any]) -> Dict[str, Any]:
+    info = {
+        "stage_root": str(stage_root),
+        "source": plan_meta.get("source", "github"),
+        "old_version": plan_meta.get("old_version", get_app_version(base_dir)),
+        "new_version": plan_meta.get("new_version", ""),
+        "change_count": len(plan_meta.get("to_download") or []) + len(plan_meta.get("to_delete") or []),
+        "download_count": len(plan_meta.get("to_download") or []),
+        "delete_count": len(plan_meta.get("to_delete") or []),
+        "total_bytes": int(plan_meta.get("total_bytes") or 0),
+        "changelog": plan_meta.get("changelog") or [],
+        "frontend_only": _is_frontend_only(plan_meta),
+        "staged_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    _atomic_write_json(base_dir / "staging" / ".ready_update.json", info)
+    return info
+
+
+def get_ready_staged_update(base_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    bdir = base_dir or BASE_DIR
+    marker = bdir / "staging" / ".ready_update.json"
+    info = _read_json(marker)
+    if not isinstance(info, dict):
+        return None
+    sroot = Path(str(info.get("stage_root") or ""))
+    if not sroot.exists() or not (sroot / "plan.json").exists():
+        marker.unlink(missing_ok=True)
+        return None
+    return info
+
+
+def discard_staged_update(base_dir: Optional[Path] = None) -> None:
+    bdir = base_dir or BASE_DIR
+    marker = bdir / "staging" / ".ready_update.json"
+    info = _read_json(marker)
+    if isinstance(info, dict):
+        sroot = Path(str(info.get("stage_root") or ""))
+        if sroot.exists() and (bdir / "staging").resolve() in sroot.resolve().parents:
+            shutil.rmtree(sroot, ignore_errors=True)
+    if marker.exists():
+        marker.unlink(missing_ok=True)
 
 
 def _detect_local_package_root(root_dir: Path) -> Path:
@@ -647,7 +702,8 @@ def stage_local_update(
             "total_bytes": total_bytes,
         }
         _atomic_write_json(stage_root / "plan.json", plan_meta)
-        return {"ok": True, "stage_root": str(stage_root), "plan": plan_meta}
+        ready_info = _write_ready_marker(bdir, stage_root, plan_meta)
+        return {"ok": True, "stage_root": str(stage_root), "plan": plan_meta, "staged": ready_info}
     finally:
         if extract_tmp and extract_tmp.exists():
             shutil.rmtree(extract_tmp, ignore_errors=True)

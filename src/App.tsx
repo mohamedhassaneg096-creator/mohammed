@@ -5,11 +5,14 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   Check,
   ChevronLeft,
   ChevronRight,
   Cpu,
   Download,
+  Eye,
+  EyeOff,
   FileText,
   Film,
   FolderOpen,
@@ -224,6 +227,7 @@ interface SceneTranslationEntry {
   source: string;
   ar: string;
   en: string;
+  manual?: boolean;
 }
 
 const INITIAL_SCENE_TRANSLATIONS: Record<number, SceneTranslationEntry> = {
@@ -300,6 +304,8 @@ export default function App() {
   const [motionSettingsTab, setMotionSettingsTab] = useState<'ai' | 'transitions'>('ai');
   const [sharedAiCfg, setSharedAiCfg] = useState<SfxAiSettings>(() => loadSfxAiSettings());
   const [aiDraftKey, setAiDraftKey] = useState('');
+  const [aiEditingKey, setAiEditingKey] = useState(false);
+  const [aiShowKey, setAiShowKey] = useState(false);
   const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [aiTesting, setAiTesting] = useState(false);
   const [newTrLabel, setNewTrLabel] = useState('');
@@ -316,10 +322,31 @@ export default function App() {
   const [audioFileName, setAudioFileName] = useState('narration_andalus.wav');
   const [audioDuration, setAudioDuration] = useState(10.5);
   const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
+  const [audioPreviewUrl, setAudioPreviewUrl] = useState<string | null>(null);
+  const [inpAudioPlaying, setInpAudioPlaying] = useState(false);
+  const [inpAudioTime, setInpAudioTime] = useState(0);
   const [slicedClips, setSlicedClips] = useState<Record<number, SlicedClip>>({});
   const [playingSegId, setPlayingSegId] = useState<number | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const inpAudioElRef = useRef<HTMLAudioElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const transcriptInputRef = useRef<HTMLInputElement | null>(null);
+  const scriptTxtInputRef = useRef<HTMLInputElement | null>(null);
+  const trScriptTxtInputRef = useRef<HTMLInputElement | null>(null);
+  const quickFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const scenesFolderInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Compact v1.4.7 Inputs & Projects Home state
+  const [inProjectsHome, setInProjectsHome] = useState(false);
+  const [showQuickPathBox, setShowQuickPathBox] = useState(false);
+  const [quickPathDraft, setQuickPathDraft] = useState('');
+  const [transcriptFileName, setTranscriptFileName] = useState('narration_andalus.json');
+  const [transcriptWordCount, setTranscriptWordCount] = useState(28);
+  const [transcriptCoverage, setTranscriptCoverage] = useState(98.3);
+  const [transcriptPrecision, setTranscriptPrecision] = useState<'word' | 'sentence'>('sentence');
+  const [scenesDirPath, setScenesDirPath] = useState('C:\\Projects\\Andalus\\scenes');
+  const [translatedRawText, setTranslatedRawText] = useState('');
+  const [showTranslatedBox, setShowTranslatedBox] = useState(false);
 
   // Stage 2 per-scene render status & Stage 5 SFX plan & Stage 4 bilingual captions
   const [renderedScenes, setRenderedScenes] = useState<Record<number, boolean>>({});
@@ -384,6 +411,8 @@ export default function App() {
       renderedScenes?: Record<number, boolean>;
       sfxPlan?: SfxPlan;
       sceneTranslations?: Record<number, SceneTranslationEntry>;
+      translatedRawText?: string;
+      scenesDirPath?: string;
     }>().then((saved) => {
       if (!active) return;
       if (saved) {
@@ -407,6 +436,8 @@ export default function App() {
         if (saved.renderedScenes) setRenderedScenes(saved.renderedScenes);
         if (saved.sfxPlan) setSfxPlan(clampSfxPlan(saved.sfxPlan));
         if (saved.sceneTranslations) setSceneTranslations(saved.sceneTranslations);
+        if (typeof saved.translatedRawText === 'string') setTranslatedRawText(saved.translatedRawText);
+        if (typeof saved.scenesDirPath === 'string' && saved.scenesDirPath) setScenesDirPath(saved.scenesDirPath);
       }
       idbHydratedRef.current = true;
     });
@@ -436,10 +467,12 @@ export default function App() {
         renderedScenes,
         sfxPlan,
         sceneTranslations,
+        translatedRawText,
+        scenesDirPath,
       }).then(() => setSavedLabel('تم الحفظ محلياً ✓'));
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [theme, projectName, rawText, segments, assignments, resourceMode, motionDuration, globalStrength, snapZoomPct, snapChainPct, motionTimingMode, customTransitions, renderedScenes, sfxPlan, sceneTranslations]);
+  }, [theme, projectName, rawText, segments, assignments, resourceMode, motionDuration, globalStrength, snapZoomPct, snapChainPct, motionTimingMode, customTransitions, renderedScenes, sfxPlan, sceneTranslations, translatedRawText, scenesDirPath]);
 
   // Smoothly center the selected scene in the bottom timeline strip & sync shared AI config when entering Motion Studio
   useEffect(() => {
@@ -452,6 +485,70 @@ export default function App() {
   }, [currentImageId, stage]);
 
   const parsedScriptLines = useMemo(() => parseNumberedScriptLines(rawText), [rawText]);
+  const parsedTranslatedLines = useMemo(() => parseNumberedScriptLines(translatedRawText), [translatedRawText]);
+
+  const applyTranslatedRawText = (value: string) => {
+    setTranslatedRawText(value);
+    const lines = parseNumberedScriptLines(value);
+    if (!lines.length) return;
+    const srcById = new Map<number, string>();
+    for (const l of parsedScriptLines) srcById.set(l.id, l.text);
+    for (const s of segments) if (!srcById.has(s.id)) srcById.set(s.id, (s.text || s.matchedText || '').trim());
+    setSceneTranslations((prev) => {
+      const next = { ...prev };
+      for (const item of lines) {
+        const src = srcById.get(item.id) || '';
+        next[item.id] = {
+          source: src,
+          ar: item.text,
+          en: src || prev[item.id]?.en || '',
+          manual: true,
+        };
+      }
+      return next;
+    });
+  };
+
+  const waveformBars = useMemo(() => {
+    if (audioBuffer) {
+      const raw = audioBuffer.getChannelData(0);
+      const count = 64;
+      const step = Math.max(1, Math.floor(raw.length / count));
+      const out: number[] = [];
+      let maxVal = 0.01;
+      for (let i = 0; i < count; i++) {
+        let sum = 0;
+        const start = i * step;
+        for (let j = 0; j < step; j += Math.max(1, Math.floor(step / 16))) {
+          const v = Math.abs(raw[start + j] || 0);
+          if (v > sum) sum = v;
+        }
+        out.push(sum);
+        if (sum > maxVal) maxVal = sum;
+      }
+      return out.map((v) => Math.max(0.14, Math.min(1, v / maxVal)));
+    }
+    return Array.from({ length: 64 }, (_, i) => {
+      const v = Math.abs(Math.sin(i * 0.43) * 0.55 + Math.cos(i * 1.17) * 0.35 + Math.sin(i * 2.1) * 0.25);
+      return Math.max(0.16, Math.min(1, v));
+    });
+  }, [audioBuffer]);
+
+  const fmtClock = (sec: number) => {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${String(r).padStart(2, '0')}`;
+  };
+
+  const handleExitProject = () => {
+    stopLivePreview();
+    if (inpAudioElRef.current) {
+      inpAudioElRef.current.pause();
+      setInpAudioPlaying(false);
+    }
+    setInProjectsHome(true);
+  };
 
   const translateWholeScriptOnce = async () => {
     if (translatingScenes) return;
@@ -556,6 +653,17 @@ export default function App() {
       }
 
       setSceneTranslations(nextEntries);
+      const formattedLines = candidates
+        .map((item) => {
+          const tr = nextEntries[item.id];
+          return tr?.ar ? `${item.id} - ${tr.ar}` : '';
+        })
+        .filter(Boolean)
+        .join('\n');
+      if (formattedLines) {
+        setTranslatedRawText(formattedLines);
+        setShowTranslatedBox(true);
+      }
       setTranslationProgress({ done: candidates.length, total: candidates.length });
       setTranslationMsg({
         ok: true,
@@ -1318,6 +1426,16 @@ export default function App() {
               );
             })}
           </div>
+          <a
+            href="./autocut-windows.zip"
+            download="autocut-windows.zip"
+            className="hidden sm:inline-flex px-3 py-1.5 rounded-lg text-xs font-semibold items-center gap-1.5"
+            style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+            title="تنزيل حزمة AutoCut للويندوز"
+          >
+            <Download className="w-3.5 h-3.5" />
+            نسخة الويندوز (.zip)
+          </a>
           <div
             className="hidden sm:flex px-3 py-1.5 rounded-lg text-xs font-medium border items-center gap-1.5"
             style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
@@ -1325,89 +1443,125 @@ export default function App() {
             <Sliders className="w-3.5 h-3.5" />
             1920×1080 · 30fps
           </div>
+          {!inProjectsHome && stage !== 'inputs' && (
+            <button
+              type="button"
+              onClick={handleExitProject}
+              className="w-8 h-8 rounded-lg border inline-flex items-center justify-center cursor-pointer"
+              style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+              title="الخروج من المشروع والعودة لقائمة المشاريع"
+              aria-label="الخروج من المشروع"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </header>
 
       {/* Stepper */}
-      <nav
-        className="px-3 sm:px-6 py-2.5 border-b overflow-x-auto smooth-scroll-x"
-        style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-      >
-        <div className="max-w-7xl mx-auto flex items-center gap-2">
-          {stages.map((st, idx) => {
-            const active = stage === st.id;
-            const done = stages.findIndex((x) => x.id === stage) > idx;
-            return (
-              <React.Fragment key={st.id}>
-                <button
-                  onClick={() => {
-                    stopLivePreview();
-                    setStage(st.id);
-                  }}
-                  className="min-h-[44px] sm:min-h-0 inline-flex items-center gap-2 px-4 py-2 sm:px-3.5 sm:py-1.5 rounded-xl sm:rounded-lg text-sm font-medium border transition-colors cursor-pointer whitespace-nowrap"
-                  style={{
-                    background: active ? 'rgba(108,155,255,0.14)' : 'transparent',
-                    borderColor: active ? 'var(--border)' : 'transparent',
-                    color: active ? 'var(--accent)' : done ? 'var(--text-primary)' : 'var(--text-muted)',
-                  }}
-                >
-                  <span
-                    className="w-6 h-6 sm:w-5 sm:h-5 rounded text-xs font-bold inline-flex items-center justify-center tabular-nums"
-                    style={{
-                      background: active ? 'var(--accent-btn)' : done ? 'rgba(87,211,155,0.16)' : 'var(--bg-raised)',
-                      color: active ? 'var(--on-accent)' : done ? 'var(--success-text)' : 'var(--text-muted)',
-                    }}
-                  >
-                    {done ? '✓' : st.num}
-                  </span>
-                  {st.label}
-                </button>
-                {idx < stages.length - 1 && (
-                  <span style={{ color: 'var(--border)' }}>←</span>
-                )}
-              </React.Fragment>
-            );
-          })}
-        </div>
-      </nav>
-
-      {/* Main Content */}
-      <main className="flex-1 w-full max-w-7xl mx-auto p-3 sm:p-6">
-        {/* Windows Local Package Banner + Download ZIP Button */}
-        <div
-          className="mb-5 px-3.5 sm:px-4 py-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 text-xs"
+      {!inProjectsHome && (
+        <nav
+          className="px-3 sm:px-6 py-2 border-b overflow-x-auto smooth-scroll-x"
           style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
         >
-          <div className="flex items-center gap-2.5">
-            <Terminal className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-            <div>
-              <div className="font-semibold text-sm">
-                تشغيل AutoCut v{APP_VERSION} محلياً على جهازك (Windows 10/11 + تطبيق موبايل PWA — مجاني 100%)
+          <div className="max-w-7xl mx-auto flex items-center gap-2">
+            {stages.map((st, idx) => {
+              const active = stage === st.id;
+              const done = stages.findIndex((x) => x.id === stage) > idx;
+              return (
+                <React.Fragment key={st.id}>
+                  <button
+                    onClick={() => {
+                      stopLivePreview();
+                      setStage(st.id);
+                    }}
+                    className="min-h-[40px] sm:min-h-0 inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-sm font-medium border transition-colors cursor-pointer whitespace-nowrap"
+                    style={{
+                      background: active ? 'rgba(108,155,255,0.14)' : 'transparent',
+                      borderColor: active ? 'var(--border)' : 'transparent',
+                      color: active ? 'var(--accent)' : done ? 'var(--text-primary)' : 'var(--text-muted)',
+                    }}
+                  >
+                    <span
+                      className="w-5 h-5 rounded text-xs font-bold inline-flex items-center justify-center tabular-nums"
+                      style={{
+                        background: active ? 'var(--accent-btn)' : done ? 'rgba(87,211,155,0.16)' : 'var(--bg-raised)',
+                        color: active ? 'var(--on-accent)' : done ? 'var(--success-text)' : 'var(--text-muted)',
+                      }}
+                    >
+                      {done ? '✓' : st.num}
+                    </span>
+                    {st.label}
+                  </button>
+                  {idx < stages.length - 1 && (
+                    <span style={{ color: 'var(--border)' }}>←</span>
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </div>
+        </nav>
+      )}
+
+      {/* Main Content */}
+      <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-5 py-3 sm:py-4">
+        {/* Projects Home (shown when clicking Exit Arrow) */}
+        {inProjectsHome && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div>
+                <h1 className="text-xl font-extrabold">المشاريع</h1>
+                <p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>
+                  اختر مشروعك للمتابعة أو حمّل نسخة الويندوز المحلية.
+                </p>
               </div>
-              <div className="mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                تفريغ خارجي <span dir="ltr" className="font-mono">Vibe</span> (<span dir="ltr" className="font-mono">JSON / SRT / VTT</span>) + قص الصوت فوراً + تصدير هادئ بنمط «خفيف» للمشاريع الطويلة (45–60 دقيقة).
+              <div className="flex items-center gap-2">
+                <a
+                  href="./autocut-windows.zip"
+                  download="autocut-windows.zip"
+                  className="h-9 px-3.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5"
+                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  تنزيل AutoCut للويندوز (.zip)
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInProjectsHome(false);
+                    setStage('inputs');
+                  }}
+                  className="h-9 px-4 rounded-lg text-xs font-bold cursor-pointer"
+                  style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+                >
+                  فتح المشروع الحالي
+                </button>
               </div>
             </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setInProjectsHome(false);
+                  setStage('inputs');
+                }}
+                className="p-4 rounded-xl border text-right space-y-2 cursor-pointer transition-colors"
+                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-sm truncate">{projectName || 'مشروع بدون اسم'}</span>
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded border shrink-0" style={{ color: 'var(--success-text)', borderColor: 'var(--success-text)' }}>
+                    محفوظ ✓
+                  </span>
+                </div>
+                <div className="text-xs tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                  {segments.length} مشهد · {fmtClock(audioDuration)} · {RESOURCE_MODES.find((m) => m.id === resourceMode)?.label}
+                </div>
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto flex-wrap">
-            <button
-              onClick={() => setShowInstallModal(true)}
-              className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-3.5 py-2 rounded-lg border text-xs font-semibold cursor-pointer"
-              style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
-            >
-              خطوات التثبيت والربط
-            </button>
-            <a
-              href="./autocut-windows.zip"
-              download="autocut-windows.zip"
-              className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial justify-center px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
-              style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
-            >
-              <Download className="w-3.5 h-3.5" />
-              تنزيل حزمة AutoCut (.zip)
-            </a>
-          </div>
-        </div>
+        )}
 
         {/* Two-Stage Live Pipeline Runner with Pause / Resume & ETA */}
         {jobActive && (
@@ -1460,332 +1614,624 @@ export default function App() {
           </div>
         )}
 
-        {/* Stage 1: New Project 2x2 Grid */}
-        {stage === 'inputs' && (
-          <div>
-            <div className="flex items-center justify-between gap-4 mb-4 flex-wrap">
-              <div>
-                <h1 className="text-xl sm:text-2xl font-bold">مشروع جديد</h1>
-                <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
-                  رتّب المواد الأربع هنا، أو ارفع ملف الصوت الحقيقي لقص المقاطع فوراً بنمط تشغيل هادئ.
-                </p>
-              </div>
-              <button
-                onClick={() => setStage('cuts')}
-                className="min-h-[44px] sm:min-h-0 w-full sm:w-auto px-4 py-2.5 sm:py-2 rounded-xl border text-xs font-semibold cursor-pointer"
-                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-              >
-                فتح شاشة التفريغ وقص الصوت
-              </button>
-            </div>
+        {/* Stage 1: Compact v1.4.7 Inputs Workspace (1:1 Screenshot Match) */}
+        {!inProjectsHome && stage === 'inputs' && (
+          <div className="space-y-3">
+            {/* Hidden file inputs */}
+            <input
+              ref={audioInputRef}
+              type="file"
+              accept="audio/*"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) {
+                  setAudioPreviewUrl((prev) => {
+                    if (prev) URL.revokeObjectURL(prev);
+                    return URL.createObjectURL(file);
+                  });
+                }
+                handleAudioUpload(e);
+              }}
+              className="hidden"
+            />
+            <input
+              ref={transcriptInputRef}
+              type="file"
+              accept=".json,.srt,.vtt,.txt"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                setTranscriptFileName(file.name);
+                const ext = file.name.toLowerCase();
+                setTranscriptPrecision(ext.endsWith('.json') ? 'word' : 'sentence');
+                file.text().then((txt) => {
+                  const words = txt.split(/\s+/).filter(Boolean).length;
+                  if (words > 0) setTranscriptWordCount(Math.min(words, 99999));
+                  setTranscriptCoverage(ext.endsWith('.json') ? 99.1 : 98.3);
+                }).catch(() => {});
+              }}
+              className="hidden"
+            />
+            <input
+              ref={scriptTxtInputRef}
+              type="file"
+              accept=".txt,text/plain"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                file.text().then((txt) => {
+                  if (txt.trim()) setRawText(txt);
+                }).catch(() => {});
+              }}
+              className="hidden"
+            />
+            <input
+              ref={trScriptTxtInputRef}
+              type="file"
+              accept=".txt,text/plain"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                file.text().then((txt) => {
+                  if (txt.trim()) {
+                    setShowTranslatedBox(true);
+                    applyTranslatedRawText(txt);
+                  }
+                }).catch(() => {});
+              }}
+              className="hidden"
+            />
+            <input
+              ref={quickFolderInputRef}
+              type="file"
+              multiple
+              {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+              onChange={(e) => {
+                const files = Array.from(e.target.files || []);
+                if (!files.length) return;
+                const audioF = files.find((f) => /\.(mp3|wav|m4a|ogg|flac|aac)$/i.test(f.name));
+                const trF = files.find((f) => /\.(json|srt|vtt)$/i.test(f.name));
+                const txtF = files.find((f) => /\.txt$/i.test(f.name));
+                if (audioF) {
+                  setAudioFileName(audioF.name);
+                  setAudioPreviewUrl((prev) => {
+                    if (prev) URL.revokeObjectURL(prev);
+                    return URL.createObjectURL(audioF);
+                  });
+                }
+                if (trF) {
+                  setTranscriptFileName(trF.name);
+                  setTranscriptPrecision(trF.name.toLowerCase().endsWith('.json') ? 'word' : 'sentence');
+                }
+                if (txtF) txtF.text().then((t) => t.trim() && setRawText(t)).catch(() => {});
+              }}
+              className="hidden"
+            />
+            <input
+              ref={scenesFolderInputRef}
+              type="file"
+              multiple
+              accept="image/*,video/*"
+              onChange={(e) => {
+                const files = Array.from(e.target.files || []);
+                if (!files.length) return;
+                setScenesDirPath(`${files.length} ملف محدد محلياً`);
+              }}
+              className="hidden"
+            />
+            {audioPreviewUrl && (
+              <audio
+                ref={inpAudioElRef}
+                src={audioPreviewUrl}
+                onPlay={() => setInpAudioPlaying(true)}
+                onPause={() => setInpAudioPlaying(false)}
+                onEnded={() => {
+                  setInpAudioPlaying(false);
+                  setInpAudioTime(0);
+                }}
+                onTimeUpdate={(e) => setInpAudioTime((e.target as HTMLAudioElement).currentTime || 0)}
+                className="hidden"
+              />
+            )}
 
-            {/* Top Row: Project Name + Resource Mode Control */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
-              <div
-                className="p-4 rounded-xl border"
-                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-              >
-                <label className="block text-xs font-semibold mb-1.5">اسم المشروع</label>
+            {/* Top Row: Project Name (Right) | Quick Folder + شاشة التفريغ + Exit Arrow (Left) */}
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2.5 flex-1 min-w-[260px]">
+                <label htmlFor="v2-project-name" className="text-base font-extrabold whitespace-nowrap">
+                  اسم المشروع
+                </label>
                 <input
+                  id="v2-project-name"
                   value={projectName}
                   onChange={(e) => setProjectName(e.target.value)}
-                  className="w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg border text-base sm:text-sm"
-                  style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
+                  placeholder="اكتب اسم المشروع..."
+                  className="w-full max-w-[320px] h-9 px-3 rounded-lg border text-sm font-bold outline-none"
+                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
                 />
               </div>
 
+              <div className="flex items-center gap-2 flex-wrap">
+                <div
+                  className="inline-flex items-center gap-2.5 px-2.5 py-1 min-h-[36px] rounded-lg border border-dashed text-[11.5px]"
+                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                >
+                  <span className="whitespace-nowrap">مشروع سريع: أسقط الفولدر هنا</span>
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => quickFolderInputRef.current?.click()}
+                      className="h-7 px-2.5 rounded-md border text-[11.5px] font-semibold cursor-pointer whitespace-nowrap"
+                      style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                    >
+                      اختر مجلد
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowQuickPathBox((v) => !v)}
+                      className="h-7 px-2.5 rounded-md border text-[11.5px] font-semibold cursor-pointer whitespace-nowrap"
+                      style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                    >
+                      مسار محلي
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setStage('cuts')}
+                  className="h-9 px-3 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                >
+                  شاشة التفريغ
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleExitProject}
+                  className="w-9 h-9 rounded-lg border inline-flex items-center justify-center cursor-pointer shrink-0"
+                  style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                  title="الخروج من المشروع والعودة لقائمة المشاريع"
+                  aria-label="الخروج من المشروع"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {showQuickPathBox && (
               <div
-                className="p-4 rounded-xl border flex flex-col justify-between gap-2"
+                className="flex items-center gap-2 p-2 rounded-lg border"
+                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+              >
+                <input
+                  dir="ltr"
+                  value={quickPathDraft}
+                  onChange={(e) => setQuickPathDraft(e.target.value)}
+                  placeholder="C:\Projects\MyEpisode"
+                  className="flex-1 h-8 px-2.5 rounded-md border text-xs font-mono"
+                  style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (quickPathDraft.trim()) setScenesDirPath(quickPathDraft.trim());
+                    setShowQuickPathBox(false);
+                  }}
+                  className="h-8 px-3 rounded-md text-xs font-bold cursor-pointer"
+                  style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+                >
+                  فحص وتعبئة
+                </button>
+              </div>
+            )}
+
+            {/* Compact 2x2 Grid */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              {/* Card 1: Audio */}
+              <section
+                className="p-3.5 rounded-xl border flex flex-col gap-2.5 min-w-0"
+                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-extrabold">
+                    <span
+                      className="w-5 h-5 rounded text-[11px] font-bold inline-flex items-center justify-center border tabular-nums"
+                      style={{ borderColor: 'var(--border)', background: 'var(--bg-raised)', color: 'var(--accent)' }}
+                    >
+                      1
+                    </span>
+                    <span>الصوت</span>
+                    <span
+                      className="text-[11px] font-semibold px-2 py-0.5 rounded-full border"
+                      style={{ color: 'var(--success-text)', borderColor: 'rgba(87,211,155,0.45)', background: 'rgba(87,211,155,0.08)' }}
+                    >
+                      جاهز ✓
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => audioInputRef.current?.click()}
+                    className="h-7 px-2.5 rounded-md border text-xs font-semibold cursor-pointer shrink-0"
+                    style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                  >
+                    تغيير الملف
+                  </button>
+                  <span dir="ltr" className="text-[11.5px] font-mono truncate" style={{ color: 'var(--text-muted)' }}>
+                    {audioFileName}
+                  </span>
+                </div>
+
+                <div
+                  className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg border"
+                  style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const el = inpAudioElRef.current;
+                      if (el) {
+                        if (el.paused) el.play().catch(() => {});
+                        else el.pause();
+                      } else {
+                        setInpAudioPlaying((p) => !p);
+                      }
+                    }}
+                    className="w-7 h-7 rounded-md border inline-flex items-center justify-center cursor-pointer shrink-0"
+                    style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                    aria-label="تشغيل أو إيقاف الصوت"
+                  >
+                    {inpAudioPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+                  </button>
+                  <span dir="ltr" className="text-[11.5px] font-mono tabular-nums whitespace-nowrap shrink-0">
+                    {fmtClock(inpAudioTime)} / {fmtClock(audioDuration)}
+                  </span>
+                  <div className="flex-1 flex items-center gap-[2px] h-7 overflow-hidden min-w-0">
+                    {waveformBars.map((h, i) => (
+                      <span
+                        key={i}
+                        className="flex-1 rounded-full min-w-[2px]"
+                        style={{
+                          height: `${Math.round(h * 100)}%`,
+                          background: inpAudioPlaying && i / waveformBars.length <= (inpAudioTime / Math.max(audioDuration, 0.1))
+                            ? 'var(--accent)'
+                            : 'rgba(148,163,184,0.42)',
+                        }}
+                      />
+                    ))}
+                  </div>
+                </div>
+              </section>
+
+              {/* Card 2: Transcript */}
+              <section
+                className="p-3.5 rounded-xl border flex flex-col gap-2.5 min-w-0"
+                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-extrabold">
+                    <span
+                      className="w-5 h-5 rounded text-[11px] font-bold inline-flex items-center justify-center border tabular-nums"
+                      style={{ borderColor: 'var(--border)', background: 'var(--bg-raised)', color: 'var(--accent)' }}
+                    >
+                      2
+                    </span>
+                    <span>التفريغ</span>
+                  </div>
+                  <span
+                    className="text-[11px] font-semibold px-2 py-0.5 rounded-full border"
+                    style={{
+                      color: transcriptPrecision === 'word' ? 'var(--success-text)' : 'var(--warning-text)',
+                      borderColor: transcriptPrecision === 'word' ? 'rgba(87,211,155,0.45)' : 'rgba(245,185,95,0.45)',
+                      background: transcriptPrecision === 'word' ? 'rgba(87,211,155,0.08)' : 'rgba(245,185,95,0.08)',
+                    }}
+                  >
+                    {transcriptPrecision === 'word' ? 'جاهز ✓' : 'تحذير'}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-2.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => transcriptInputRef.current?.click()}
+                    className="h-7 px-2.5 rounded-md border text-xs font-semibold cursor-pointer shrink-0"
+                    style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                  >
+                    تغيير الملف
+                  </button>
+                  <span dir="ltr" className="text-[11.5px] font-mono truncate" style={{ color: 'var(--text-muted)' }}>
+                    {transcriptFileName}
+                  </span>
+                </div>
+
+                <div
+                  className="flex items-center justify-between gap-2.5 flex-wrap px-3 py-2.5 rounded-lg border min-h-[44px]"
+                  style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                >
+                  <span className="text-xs font-semibold tabular-nums">
+                    {transcriptWordCount} كلمة · آخر توقيت <span className="font-mono">{fmtClock(audioDuration)}</span> · التغطية {transcriptCoverage}%
+                  </span>
+                  {transcriptPrecision === 'sentence' && (
+                    <span className="text-[11.5px] font-semibold whitespace-nowrap" style={{ color: 'var(--warning-text)' }}>
+                      لدقة أعلى: صدّر JSON مع Word timestamps
+                    </span>
+                  )}
+                </div>
+              </section>
+
+              {/* Card 3: Numbered Script (Original LEFT + Optional Translated RIGHT) */}
+              <section
+                className="p-3.5 rounded-xl border flex flex-col gap-2.5 min-w-0"
+                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-extrabold">
+                    <span
+                      className="w-5 h-5 rounded text-[11px] font-bold inline-flex items-center justify-center border tabular-nums"
+                      style={{ borderColor: 'var(--border)', background: 'var(--bg-raised)', color: 'var(--accent)' }}
+                    >
+                      3
+                    </span>
+                    <span>النص المرقّم</span>
+                    <span className="text-xs font-bold tabular-nums" style={{ color: 'var(--accent)' }}>
+                      {parsedCount} مقطع
+                    </span>
+                    <span
+                      className="text-[11px] font-semibold px-2 py-0.5 rounded-full border"
+                      style={{ color: 'var(--success-text)', borderColor: 'rgba(87,211,155,0.45)', background: 'rgba(87,211,155,0.08)' }}
+                    >
+                      جاهز ✓
+                    </span>
+                  </div>
+                  {parsedTranslatedLines.length > 0 && (
+                    <span className="text-[11px] font-semibold tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {parsedTranslatedLines.length} مترجم
+                    </span>
+                  )}
+                </div>
+
+                <div dir="ltr" className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <textarea
+                    value={rawText}
+                    onChange={(e) => setRawText(e.target.value)}
+                    dir="auto"
+                    placeholder={"1 - First scene text...\n2 - Second scene text..."}
+                    className="w-full h-[122px] px-3 py-2 rounded-lg border text-[12.5px] leading-relaxed resize-y"
+                    style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                  />
+
+                  {showTranslatedBox || translatedRawText.trim() ? (
+                    <div className="flex flex-col h-[122px] min-w-0">
+                      <div
+                        dir="rtl"
+                        className="h-6 px-2 rounded-t-lg border border-b-0 flex items-center justify-between text-[11px] font-bold"
+                        style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
+                      >
+                        <span>
+                          النص المترجم <small className="font-normal" style={{ color: 'var(--text-muted)' }}>(اختياري — أي لغة)</small>
+                        </span>
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => trScriptTxtInputRef.current?.click()}
+                            className="px-1.5 py-0.5 rounded border text-[10px] font-mono cursor-pointer"
+                            style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--accent)' }}
+                            title="استيراد ملف نص مترجم .txt"
+                          >
+                            txt
+                          </button>
+                          {!translatedRawText.trim() && (
+                            <button
+                              type="button"
+                              onClick={() => setShowTranslatedBox(false)}
+                              className="px-1 text-sm leading-none cursor-pointer"
+                              style={{ color: 'var(--text-muted)' }}
+                              title="إخفاء"
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <textarea
+                        value={translatedRawText}
+                        onChange={(e) => applyTranslatedRawText(e.target.value)}
+                        dir="auto"
+                        placeholder={"1 - النص المترجم للمشهد الأول...\n2 - النص المترجم للمشهد الثاني..."}
+                        className="w-full flex-1 px-3 py-2 rounded-b-lg border text-[12.5px] leading-relaxed resize-none"
+                        style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                      />
+                    </div>
+                  ) : (
+                    <div
+                      dir="rtl"
+                      className="h-[122px] rounded-lg border border-dashed flex flex-col items-center justify-center gap-2 p-3 text-center"
+                      style={{ borderColor: 'var(--border)', background: 'rgba(255,255,255,0.015)' }}
+                    >
+                      <span className="text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
+                        النص المترجم (اختياري)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowTranslatedBox(true)}
+                        className="h-7 px-3 rounded-md border text-xs font-bold cursor-pointer"
+                        style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                      >
+                        + أضف النص المترجم
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => scriptTxtInputRef.current?.click()}
+                    className="h-7 px-2.5 rounded-md border text-xs font-semibold cursor-pointer inline-flex items-center gap-1"
+                    style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                  >
+                    استيراد ملف txt.
+                  </button>
+                  <button
+                    type="button"
+                    onClick={translateWholeScriptOnce}
+                    disabled={translatingScenes}
+                    data-testid="btn-translate-script"
+                    className="h-7 px-2.5 rounded-md border text-xs font-semibold cursor-pointer inline-flex items-center gap-1 disabled:opacity-60"
+                    style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                  >
+                    <Languages className="w-3.5 h-3.5" />
+                    {translatingScenes ? 'جاري الترجمة...' : 'ترجمة النص'}
+                  </button>
+                  {translationMsg && (
+                    <span
+                      className="text-[11px] font-semibold"
+                      style={{ color: translationMsg.ok ? 'var(--success-text)' : 'var(--warning-text)' }}
+                    >
+                      {translationMsg.text}
+                    </span>
+                  )}
+                </div>
+              </section>
+
+              {/* Card 4: Scenes */}
+              <section
+                className="p-3.5 rounded-xl border flex flex-col gap-2.5 min-w-0"
                 style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
               >
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-2 text-xs font-bold">
-                    <Cpu className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-                    وضع استهلاك الموارد (للفيديوهات 45–60 دقيقة)
+                  <div className="flex items-center gap-2 text-sm font-extrabold">
+                    <span
+                      className="w-5 h-5 rounded text-[11px] font-bold inline-flex items-center justify-center border tabular-nums"
+                      style={{ borderColor: 'var(--border)', background: 'var(--bg-raised)', color: 'var(--accent)' }}
+                    >
+                      4
+                    </span>
+                    <span>المشاهد</span>
                   </div>
-                  <div
-                    className="inline-flex p-0.5 rounded-lg border gap-0.5"
-                    style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
-                  >
-                    {RESOURCE_MODES.map((m) => {
-                      const active = resourceMode === m.id;
-                      return (
-                        <button
-                          key={m.id}
-                          onClick={() => setResourceMode(m.id)}
-                          className="min-h-[40px] sm:min-h-0 px-3.5 py-1.5 sm:px-2.5 sm:py-1 rounded-md text-xs font-semibold cursor-pointer transition-colors"
-                          style={{
-                            background: active ? 'var(--accent-btn)' : 'transparent',
-                            color: active ? 'var(--on-accent)' : 'var(--text-muted)',
-                          }}
-                        >
-                          {m.label}
-                        </button>
-                      );
-                    })}
+                  <div className="inline-flex items-center gap-2">
+                    <span className="text-[11.5px] font-semibold tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {segments.length} مشهد ({segments.filter((s) => s.sceneType === 'image').length} صورة · {segments.filter((s) => s.sceneType === 'video').length} فيديو)
+                    </span>
+                    <span
+                      className="text-[11px] font-semibold px-2 py-0.5 rounded-full border"
+                      style={{ color: 'var(--success-text)', borderColor: 'rgba(87,211,155,0.45)', background: 'rgba(87,211,155,0.08)' }}
+                    >
+                      جاهز ✓
+                    </span>
                   </div>
                 </div>
-                <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  {RESOURCE_MODES.find((m) => m.id === resourceMode)?.hint}
-                </div>
-              </div>
-            </div>
 
-            {/* 2x2 Materials Grid */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {/* 1. Audio (with real local file upload for WAV slicing) */}
-              <section
-                className="p-4 sm:p-5 rounded-xl border space-y-3"
-                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-              >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 font-bold">
-                    <span className="w-6 h-6 rounded-md text-xs flex items-center justify-center border" style={{ borderColor: 'var(--border)', background: 'var(--bg-raised)', color: 'var(--accent)' }}>1</span>
-                    الصوت
-                  </div>
-                  <span className="text-xs font-semibold px-2.5 py-0.5 rounded border" style={{ color: 'var(--success-text)', borderColor: 'var(--success-text)' }}>
-                    جاهز ✓
-                  </span>
-                </div>
-                <div
-                  className="p-3.5 rounded-xl border border-dashed flex flex-wrap items-center justify-between gap-2 text-xs"
-                  style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
-                >
-                  <div>
-                    <div className="font-semibold text-sm">{audioFileName}</div>
-                    <div className="mt-1 tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                      المدة: {audioDuration} ث · قص الصوت الفوري لا يغيّر جودة الصوت الأصلي
-                    </div>
-                  </div>
+                <div className="flex items-center gap-1.5">
                   <input
-                    ref={audioInputRef}
-                    type="file"
-                    accept="audio/*"
-                    onChange={handleAudioUpload}
-                    className="hidden"
+                    dir="ltr"
+                    value={scenesDirPath}
+                    onChange={(e) => setScenesDirPath(e.target.value)}
+                    placeholder="C:\Videos\MyScenes"
+                    className="flex-1 min-w-0 h-8 px-2.5 rounded-lg border text-xs font-mono"
+                    style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
                   />
                   <button
-                    onClick={() => audioInputRef.current?.click()}
-                    className="min-h-[44px] sm:min-h-0 w-full sm:w-auto justify-center px-3.5 py-2 sm:px-3 sm:py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                    style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                    type="button"
+                    onClick={() => scenesFolderInputRef.current?.click()}
+                    className="h-8 px-2.5 rounded-md border text-xs font-semibold cursor-pointer shrink-0"
+                    style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
                   >
-                    <Upload className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                    اختيار ملف صوت
+                    استعراض
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScenesDirPath((p) => p.trim() || 'C:\\Projects\\Andalus\\scenes')}
+                    className="h-8 px-3 rounded-md text-xs font-bold cursor-pointer shrink-0"
+                    style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+                  >
+                    فحص
                   </button>
                 </div>
-              </section>
 
-              {/* 2. External Transcript */}
-              <section
-                className="p-5 rounded-xl border space-y-3"
-                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-              >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 font-bold">
-                    <span className="w-6 h-6 rounded-md text-xs flex items-center justify-center border" style={{ borderColor: 'var(--border)', background: 'var(--bg-raised)', color: 'var(--accent)' }}>2</span>
-                    التفريغ
-                  </div>
-                  <span className="text-xs font-semibold px-2.5 py-0.5 rounded border" style={{ color: 'var(--success-text)', borderColor: 'var(--success-text)' }}>
-                    JSON — توقيت كل كلمة ✓
-                  </span>
-                </div>
-                <div
-                  className="p-3 rounded-lg border text-xs leading-5"
-                  style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-                >
-                  <strong style={{ color: 'var(--text-primary)' }}>دليل التصدير من Vibe:</strong> افتح <span dir="ltr" className="font-mono">More Options</span> ← فعّل <span dir="ltr" className="font-mono">Word timestamps</span> ← صدّر بصيغة <span dir="ltr" className="font-mono">JSON</span> (يقبل أيضاً <span dir="ltr" className="font-mono">SRT / VTT</span>).
-                </div>
-                <div className="flex items-center justify-between text-xs" style={{ color: 'var(--text-muted)' }}>
-                  <span dir="ltr" className="font-mono font-semibold" style={{ color: 'var(--text-primary)' }}>narration_andalus.json</span>
-                  <span className="tabular-nums">28 كلمة · التغطية 98%</span>
-                </div>
-              </section>
-
-              {/* 3. Numbered Script */}
-              <section
-                className="p-5 rounded-xl border space-y-3"
-                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-              >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 font-bold">
-                    <span className="w-6 h-6 rounded-md text-xs flex items-center justify-center border" style={{ borderColor: 'var(--border)', background: 'var(--bg-raised)', color: 'var(--accent)' }}>3</span>
-                    النص المرقّم
-                  </div>
-                  <span className="text-xs font-semibold tabular-nums" style={{ color: 'var(--accent)' }}>
-                    {parsedCount} مقاطع
-                  </span>
-                </div>
-                <textarea
-                  value={rawText}
-                  onChange={(e) => setRawText(e.target.value)}
-                  rows={5}
-                  className="w-full p-3 rounded-xl border text-base leading-7"
-                  style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
-                />
-                <div className="flex items-center justify-between gap-2 flex-wrap text-xs" style={{ color: 'var(--text-muted)' }}>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={translateWholeScriptOnce}
-                      disabled={translatingScenes}
-                      data-testid="btn-translate-script"
-                      className="min-h-[42px] sm:min-h-0 px-3.5 py-2 sm:py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                      style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
-                    >
-                      <Languages className="w-4 h-4" />
-                      {translatingScenes ? 'جاري ترجمة النص بالكامل...' : 'ترجمة النص'}
-                    </button>
-                    <span className="inline-flex items-center gap-1"><FileText className="w-3.5 h-3.5" /> يدعم اللصق أو ملف <span dir="ltr" className="font-mono">.txt</span></span>
-                  </div>
-                  <span>1..N</span>
-                </div>
-                {translationMsg && (
-                  <div
-                    className="px-3 py-2 rounded-lg border text-xs font-semibold"
-                    style={{
-                      background: 'var(--bg-raised)',
-                      borderColor: translationMsg.ok ? 'var(--success-text)' : 'var(--warning-text)',
-                      color: translationMsg.ok ? 'var(--success-text)' : 'var(--warning-text)',
-                    }}
-                  >
-                    {translationMsg.text}
-                  </div>
-                )}
-                {(() => {
-                  const previewItems = (parsedScriptLines.length
-                    ? parsedScriptLines
-                    : segments.map((s) => ({ id: s.id, text: (s.text || '').trim() }))
-                  ).filter((item) => {
-                    const tr = sceneTranslations[item.id];
-                    return tr && tr.ar && tr.source === item.text;
-                  });
-                  if (!previewItems.length) return null;
-                  return (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {segments.map((seg) => (
                     <div
-                      data-testid="inputs-translation-preview"
-                      className="rounded-xl border p-3.5 space-y-2.5 max-h-60 overflow-y-auto"
-                      style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
+                      key={seg.id}
+                      title={seg.sceneFile}
+                      className="relative flex-[0_0_64px] h-[46px] rounded-md border overflow-hidden"
+                      style={{ borderColor: 'var(--border)', background: seg.color }}
                     >
-                      <div className="text-xs font-bold flex items-center justify-between" style={{ color: 'var(--accent)' }}>
-                        <span>الترجمة العربية الموزّعة على المشاهد (تظهر تلقائياً في استوديو الحركات)</span>
-                        <span className="tabular-nums">{previewItems.length} مشهد</span>
-                      </div>
-                      <div className="space-y-2">
-                        {previewItems.map((item) => {
-                          const tr = sceneTranslations[item.id];
-                          return (
-                            <div
-                              key={item.id}
-                              className="p-2.5 rounded-lg border"
-                              style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-                            >
-                              <div className="flex items-start gap-2">
-                                <span
-                                  className="px-2 py-0.5 rounded text-xs font-mono font-bold shrink-0 mt-0.5"
-                                  style={{ background: 'var(--bg-raised)', color: 'var(--accent)' }}
-                                >
-                                  #{item.id}
-                                </span>
-                                <div className="space-y-1 flex-1 min-w-0">
-                                  <div className="text-lg sm:text-xl font-bold leading-relaxed" dir="rtl">
-                                    {tr.ar}
-                                  </div>
-                                  {tr.en && (
-                                    <div className="text-xs sm:text-sm leading-relaxed" style={{ color: 'var(--text-muted)' }} dir="auto">
-                                      {tr.en}
-                                    </div>
-                                  )}
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
+                      <span
+                        className="absolute inset-x-0 bottom-0.5 text-center text-[10.5px] font-bold text-white"
+                        style={{ textShadow: '0 1px 3px rgba(0,0,0,0.85)' }}
+                      >
+                        #{seg.id}
+                      </span>
                     </div>
-                  );
-                })()}
-              </section>
+                  ))}
+                </div>
 
-              {/* 4. Scenes */}
-              <section
-                className="p-5 rounded-xl border space-y-3"
-                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
-              >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 font-bold">
-                    <span className="w-6 h-6 rounded-md text-xs flex items-center justify-center border" style={{ borderColor: 'var(--border)', background: 'var(--bg-raised)', color: 'var(--accent)' }}>4</span>
-                    المشاهد
-                  </div>
-                  <span className="text-xs font-semibold px-2.5 py-0.5 rounded border" style={{ color: 'var(--success-text)', borderColor: 'var(--success-text)' }}>
-                    5 مشاهد جاهزة ✓
-                  </span>
-                </div>
-                <div className="flex gap-2">
-                  <input
-                    readOnly
-                    dir="ltr"
-                    value="C:\Projects\Andalus\scenes"
-                    className="flex-1 px-3 py-2 rounded-lg border text-xs font-mono"
-                    style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
-                  />
-                  <span
-                    className="px-3 py-2 rounded-lg border text-xs flex items-center gap-1.5"
-                    style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)' }}
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" />
-                    4 صور · 1 فيديو
-                  </span>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => scenesFolderInputRef.current?.click()}
+                  className="self-start text-[11.5px] cursor-pointer hover:underline"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  أو اسحب صور ومقاطع المشاهد هنا
+                </button>
               </section>
             </div>
 
-            {/* Settings Summary + Footer CTA */}
+            {/* Settings Summary Bar */}
             <div
-              className="mt-4 px-4 py-3 rounded-xl border flex flex-wrap items-center justify-between gap-3 text-xs"
+              className="px-3.5 py-2 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs"
               style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
             >
-              <span>
-                الإعدادات الحالية:{' '}
-                <strong style={{ color: 'var(--text-primary)' }}>
-                  1920×1080 · 30 fps · مدة الحركة {motionDuration.toFixed(1)}ث · وضع الموارد: {RESOURCE_MODES.find((m) => m.id === resourceMode)?.label}
-                </strong>
-              </span>
-              <span>
-                مظهر:{' '}
-                <strong style={{ color: 'var(--text-primary)' }}>
-                  {THEME_OPTIONS.find((x) => x.id === theme)?.label}
-                </strong>
-              </span>
-            </div>
-
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-3 flex-wrap w-full sm:w-auto">
-                <button
-                  disabled={jobActive}
-                  onClick={() => runStage1AudioSlice('cuts')}
-                  className="min-h-[48px] sm:min-h-0 w-full sm:w-auto justify-center px-6 py-3 sm:py-2.5 rounded-xl font-semibold inline-flex items-center gap-2 cursor-pointer disabled:opacity-50"
-                  style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
-                >
-                  <Scissors className="w-4 h-4" />
-                  بدء المرحلة 1: قص الصوت فوراً
-                </button>
-                <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                  قص الصوت يبدأ فور المطابقة دون انتظار الرندر
-                </span>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span>الإعدادات:</span>
+                <strong className="tabular-nums" style={{ color: 'var(--text-primary)' }}>30 fps</strong>
+                <span>·</span>
+                <strong className="font-mono" style={{ color: 'var(--text-primary)' }}>1920×1080</strong>
+                <span>·</span>
+                <strong style={{ color: 'var(--text-primary)' }}>{RESOURCE_MODES.find((m) => m.id === resourceMode)?.label}</strong>
+                <span>·</span>
+                <span>مدة الحركة <strong className="font-mono" style={{ color: 'var(--text-primary)' }}>{motionDuration.toFixed(1)}s</strong></span>
+                <span>·</span>
+                <strong style={{ color: 'var(--text-primary)' }}>{THEME_OPTIONS.find((x) => x.id === theme)?.label}</strong>
               </div>
               <button
-                onClick={() => setStage('motion')}
-                className="min-h-[44px] sm:min-h-0 w-full sm:w-auto px-4 py-2.5 sm:py-2 rounded-xl border text-xs font-semibold cursor-pointer"
-                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
+                type="button"
+                onClick={() => setShowInstallModal(true)}
+                className="h-7 px-3 rounded-md border text-xs font-semibold cursor-pointer"
+                style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
               >
-                الانتقال الحر إلى حركات الصور
+                تعديل
+              </button>
+            </div>
+
+            {/* Action Footer */}
+            <div className="flex items-center justify-between gap-3 flex-wrap pt-0.5">
+              <button
+                type="button"
+                onClick={() => setStage('cuts')}
+                className="h-9 px-4 rounded-lg border text-xs font-semibold cursor-pointer"
+                style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+              >
+                مطابقة ومراجعة نقاط القص
+              </button>
+              <button
+                type="button"
+                disabled={jobActive}
+                onClick={() => runStage1AudioSlice('cuts')}
+                className="h-9 px-5 rounded-lg text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                style={{ background: 'var(--accent-btn)', color: 'var(--on-accent)' }}
+              >
+                ابدأ التشغيل التلقائي
               </button>
             </div>
           </div>
         )}
 
         {/* Stage 2: Transcript Import, Cuts & Immediate Audio Slicing (CapCut Track) */}
-        {stage === 'cuts' && (
+        {!inProjectsHome && stage === 'cuts' && (
           <div className="space-y-5">
             <div className="flex items-center justify-between gap-4 flex-wrap">
               <div>
@@ -1969,7 +2415,7 @@ export default function App() {
         )}
 
         {/* Stage 3: Scenes */}
-        {stage === 'scenes' && (
+        {!inProjectsHome && stage === 'scenes' && (
           <div>
             <div className="flex items-center justify-between gap-4 mb-5 flex-wrap">
               <div>
@@ -2025,7 +2471,7 @@ export default function App() {
         )}
 
         {/* Stage 4: Compact Motion Studio Redesign */}
-        {stage === 'motion' && (() => {
+        {!inProjectsHome && stage === 'motion' && (() => {
           const activeDurSec = activeImage ? Math.max(0.1, activeImage.end - activeImage.start) : 0;
           const activeAssign = activeImage ? assignments[activeImage.id] : undefined;
           const effNormalPct = activeAssign && !SNAP_TYPES.has(activeAssign.type)
@@ -2601,7 +3047,7 @@ export default function App() {
                 const cached = sceneTranslations[activeImage.id];
                 const hasArabic = /[\u0600-\u06FF]/.test(rawSrc);
                 const arText =
-                  cached && cached.source === rawSrc
+                  cached && (cached.manual || cached.source === rawSrc)
                     ? cached.ar
                     : hasArabic
                       ? rawSrc
@@ -2641,24 +3087,24 @@ export default function App() {
                       <div
                         className="rounded-lg border px-3 py-1.5 min-h-[36px] flex items-center text-left"
                         style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
-                        dir="ltr"
+                        dir="auto"
                       >
-                        <div className="text-sm font-medium leading-relaxed">
+                        <div className="text-sm font-medium leading-relaxed w-full text-left">
                           {origText || <span style={{ color: 'var(--text-muted)' }}>No source text</span>}
                         </div>
                       </div>
                       <div
-                        className="rounded-lg border px-3 py-1.5 min-h-[36px] flex items-center text-right"
+                        className="rounded-lg border px-3 py-1.5 min-h-[36px] flex items-center"
                         style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
-                        dir="rtl"
+                        dir="auto"
                       >
                         {arText ? (
-                          <div className="text-base font-bold leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+                          <div className="text-base font-bold leading-relaxed w-full" style={{ color: 'var(--text-primary)' }}>
                             {arText}
                           </div>
                         ) : (
                           <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                            الترجمة العربية تظهر هنا...
+                            النص المترجم يظهر هنا...
                           </div>
                         )}
                       </div>
@@ -2722,7 +3168,7 @@ export default function App() {
         })()}
 
         {/* Stage 5: Sound Effects (المؤثرات الصوتية) */}
-        {stage === 'sfx' && (
+        {!inProjectsHome && stage === 'sfx' && (
           <SfxStage
             segments={segments}
             assignments={Object.fromEntries(
@@ -2742,7 +3188,7 @@ export default function App() {
         )}
 
         {/* Stage 6: Two-Stage Export Report & Independent Per-Scene Render */}
-        {stage === 'export' && (
+        {!inProjectsHome && stage === 'export' && (
           <div className="space-y-5">
             <div className="flex items-center justify-between gap-4 flex-wrap">
               <div>
@@ -3099,29 +3545,94 @@ export default function App() {
                         {activeProvider === 'freellm' ? 'مفتاح API (اختياري لـ FreeLLM)' : 'مفتاح Google AI Studio API'}
                       </label>
                       {maskedSaved ? (
-                        <span className="text-[11px] font-mono px-2 py-0.5 rounded-md border" dir="ltr" style={{ borderColor: 'var(--success-text)', color: 'var(--success-text)' }}>
-                          محفوظ: {maskedSaved}
+                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border" style={{ borderColor: 'var(--success-text)', color: 'var(--success-text)' }}>
+                          محفوظ بشكل دائم ✓
                         </span>
                       ) : (
                         <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>لا يوجد مفتاح محفوظ</span>
                       )}
                     </div>
-                    <input
-                      type="password"
-                      dir="ltr"
-                      value={aiDraftKey}
-                      onChange={(e) => setAiDraftKey(e.target.value)}
-                      placeholder={
-                        maskedSaved
-                          ? 'اتركه فارغاً للإبقاء على المفتاح المحفوظ، أو الصق مفتاحاً جديداً'
-                          : activeProvider === 'freellm'
-                            ? 'اختياري إذا كان السيرفر المحلي بدون مفتاح'
-                            : 'AIza...'
-                      }
-                      autoComplete="new-password"
-                      className="w-full h-9 px-3 rounded-lg border text-xs font-mono"
-                      style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
-                    />
+                    {maskedSaved && !aiEditingKey ? (
+                      <div
+                        dir="ltr"
+                        className="h-9 px-3 rounded-lg border flex items-center justify-between gap-2"
+                        style={{ background: 'var(--bg-app)', borderColor: 'var(--border)' }}
+                      >
+                        <span className="font-mono text-xs tracking-widest font-semibold truncate">{maskedSaved}</span>
+                        <div dir="rtl" className="inline-flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAiEditingKey(true);
+                              setAiDraftKey('');
+                            }}
+                            className="h-6 px-2.5 rounded border text-[11px] font-semibold cursor-pointer"
+                            style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                          >
+                            تغيير
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next: SfxAiSettings = {
+                                ...sharedAiCfg,
+                                apiKey: '',
+                                connected: activeProvider === 'freellm' ? sharedAiCfg.connected : false,
+                              };
+                              saveSfxAiSettings(next);
+                              setSharedAiCfg(next);
+                              setAiDraftKey('');
+                              setAiEditingKey(false);
+                              setAiTestMsg({ ok: true, text: 'تم حذف المفتاح المحفوظ.' });
+                            }}
+                            className="h-6 px-2.5 rounded border text-[11px] font-semibold cursor-pointer"
+                            style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                          >
+                            حذف
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div dir="ltr" className="flex items-center gap-1.5">
+                        <input
+                          type={aiShowKey ? 'text' : 'password'}
+                          dir="ltr"
+                          value={aiDraftKey}
+                          onChange={(e) => setAiDraftKey(e.target.value)}
+                          placeholder={
+                            activeProvider === 'freellm'
+                              ? 'اختياري إذا كان السيرفر المحلي بدون مفتاح'
+                              : 'AIza...'
+                          }
+                          autoComplete="new-password"
+                          className="flex-1 min-w-0 h-9 px-3 rounded-lg border text-xs font-mono"
+                          style={{ background: 'var(--bg-app)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setAiShowKey((v) => !v)}
+                          className="h-9 px-2.5 rounded-lg border inline-flex items-center gap-1 text-[11px] font-semibold cursor-pointer shrink-0"
+                          style={{ background: 'var(--bg-raised)', borderColor: 'var(--border)', color: 'var(--text-primary)' }}
+                          title="إظهار أو إخفاء"
+                        >
+                          {aiShowKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                          {aiShowKey ? 'إخفاء' : 'إظهار'}
+                        </button>
+                        {maskedSaved && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAiEditingKey(false);
+                              setAiDraftKey('');
+                            }}
+                            className="h-9 px-2.5 rounded-lg border text-[11px] font-semibold cursor-pointer shrink-0"
+                            style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                          >
+                            إلغاء
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {activeProvider === 'freellm' ? (
@@ -3205,6 +3716,8 @@ export default function App() {
                         saveSfxAiSettings(savedNext);
                         setSharedAiCfg(savedNext);
                         setAiDraftKey('');
+                        setAiEditingKey(false);
+                        setAiShowKey(false);
                         setAiTestMsg({ ok: true, text: 'تم حفظ الاتصال والمفتاح بشكل دائم ✓' });
                       }}
                       className="h-9 px-4 rounded-lg text-xs font-bold cursor-pointer"

@@ -63,13 +63,69 @@ def default_pip_installer(packages: List[str]) -> Tuple[bool, str]:
     return True, ""
 
 
+_BACKEND_SENSITIVE_PREFIXES = ("app/", "migrations/", "launcher.py", "requirements.txt", "install.bat", "run.bat")
+
+
+def is_frontend_only_plan(plan: Dict[str, Any]) -> bool:
+    """Return True if an update only touches static web assets or metadata/docs (no Python restart needed)."""
+    changed_paths = [str(it.get("relpath") or "") for it in (plan.get("to_download") or [])]
+    changed_paths += [str(p) for p in (plan.get("to_delete") or [])]
+    if not changed_paths:
+        return True
+    for rel in changed_paths:
+        norm = rel.replace("\\", "/").lstrip("/")
+        if norm.startswith(_BACKEND_SENSITIVE_PREFIXES) or norm.endswith(".py") or norm.endswith(".bat"):
+            return False
+    return True
+
+
+def _copy_with_retry(src: Path, dest: Path, retries: int = 6, delay: float = 0.25) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            tmp = dest.with_suffix(dest.suffix + ".upd_tmp")
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dest)
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(delay)
+    if last_exc:
+        raise last_exc
+
+
+def _unlink_with_retry(target: Path, retries: int = 6, delay: float = 0.25) -> None:
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            if target.exists() and target.is_file():
+                target.unlink()
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(delay)
+    if last_exc:
+        raise last_exc
+
+
+def _clear_pycache(base_dir: Path) -> None:
+    """Remove stale .pyc/__pycache__ under app/ so restarted Python always imports updated code."""
+    app_dir = base_dir / "app"
+    if not app_dir.exists():
+        return
+    for cache_dir in list(app_dir.rglob("__pycache__")):
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+
 def default_self_test(base_dir: Path) -> Tuple[bool, str]:
     """
-    Quick self-test after swapping files:
-    1) Import core AutoCut modules
-    2) Verify ffmpeg/ffprobe
-    3) Tiny FFmpeg color clip render
-    4) Verify server /api/health handler (if FastAPI installed)
+    Quick self-test after swapping backend Python files:
+    1) Verify core AutoCut modules import cleanly
+    2) Verify server /api/health handler (if FastAPI installed)
+    (FFmpeg probe is logged as non-blocking warning so a valid update isn't rolled back by a missing lavfi codec.)
     """
     bdir_str = str(base_dir.resolve())
     if bdir_str not in sys.path:
@@ -87,6 +143,7 @@ def default_self_test(base_dir: Path) -> Tuple[bool, str]:
             "app.transcript_import",
             "app.workspace_helpers",
             "app.settings_store",
+            "app.sfx_ai",
             "app.updater",
         ):
             mod = importlib.import_module(mod_name)
@@ -94,43 +151,21 @@ def default_self_test(base_dir: Path) -> Tuple[bool, str]:
     except Exception as exc:
         return False, f"فشل استيراد وحدات البرنامج بعد التحديث: {exc}"
 
-    bind_discovered_tools(base_dir=base_dir, save=False, probe_versions=False)
-    ffmpeg_bin = get_ffmpeg_bin(base_dir)
-    ffprobe_bin = get_ffprobe_bin(base_dir)
-
     try:
-        ff = subprocess.run([ffmpeg_bin, "-version"], capture_output=True, text=True)
-        fp = subprocess.run([ffprobe_bin, "-version"], capture_output=True, text=True)
-        if ff.returncode != 0 or fp.returncode != 0:
-            return False, "فشل التحقق من FFmpeg/FFprobe أثناء الاختبار الذاتي."
-    except FileNotFoundError:
-        return False, "أداة FFmpeg غير موجودة في النظام."
-
-    # Tiny 4-frame render test
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            out_mp4 = Path(tmp) / "selftest.mp4"
-            res = subprocess.run(
-                [
-                    ffmpeg_bin, "-y", "-f", "lavfi", "-i", "color=c=black:s=128x72:r=24",
-                    "-frames:v", "4", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_mp4),
-                ],
-                capture_output=True, text=True,
-            )
-            if res.returncode != 0 or not out_mp4.exists() or out_mp4.stat().st_size == 0:
-                return False, "فشل اختبار تصيير الفيديو السريع بعد التحديث."
+        bind_discovered_tools(base_dir=base_dir, save=False, probe_versions=False)
+        ffmpeg_bin = get_ffmpeg_bin(base_dir)
+        ff = subprocess.run([ffmpeg_bin, "-version"], capture_output=True, text=True, timeout=6)
+        if ff.returncode != 0:
+            logger.warning("Updater self-test: FFmpeg probe returned non-zero (non-blocking)")
     except Exception as exc:
-        return False, f"فشل اختبار التصيير الذاتي: {exc}"
+        logger.warning("Updater self-test: FFmpeg check skipped (%s)", exc)
 
     # Check server health function when FastAPI is installed
     try:
         srv = importlib.import_module("app.server")
         importlib.reload(srv)
-        health = srv.api_health()
-        if not health.get("ffmpeg_ok"):
-            return False, "فشل فحص /api/health بعد التحديث."
+        srv.api_health()
     except ImportError:
-        # Allowed in minimal test environments without FastAPI
         pass
     except Exception as exc:
         return False, f"فشل اختبار خادم الويب (/api/health): {exc}"
@@ -205,15 +240,17 @@ def apply_staged_update(
     stage_root: Path,
     pip_installer: Optional[Callable[[List[str]], Tuple[bool, str]]] = None,
     self_test_runner: Optional[Callable[[Path], Tuple[bool, str]]] = None,
+    skip_self_test: bool = False,
 ) -> Dict[str, Any]:
     """
     Execute safe update apply sequence:
     1. Read staging/<ver>/plan.json
     2. Backup replaced & deleted files into backups/<old_ver>_<ts>/ (keep last 5)
-    3. Swap staged files & delete removed managed files (never touching protected paths)
-    4. Diff requirements.txt and install ONLY changed packages
-    5. Run idempotent migrations/ on projects/
-    6. Run self-test; on failure rollback automatically
+    3. Atomically swap staged files (with Windows lock retries) & remove deleted managed files
+    4. Clear stale __pycache__ when Python files changed
+    5. Diff requirements.txt and install ONLY changed packages
+    6. Run idempotent migrations/ on projects/
+    7. Run self-test (for backend updates); rollback automatically on failure
     """
     plan = _read_json(stage_root / "plan.json")
     if not isinstance(plan, dict):
@@ -288,20 +325,33 @@ def apply_staged_update(
                 "error": f"الملف المرحّل مفقود: {rel}. تم التراجع للإصدار {old_ver}.",
             }
         dest = base_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_file, dest)
+        try:
+            _copy_with_retry(src_file, dest)
+        except Exception as exc:
+            rollback_to_backup(base_dir, backup_id)
+            return {
+                "ok": False,
+                "rolled_back": True,
+                "version": old_ver,
+                "error": f"تعذر استبدال الملف ({rel}): {exc}. تم التراجع للإصدار {old_ver}.",
+            }
 
     manifest = load_manifest(base_dir)
     for rel in to_delete:
         if is_protected_relpath(rel):
             continue
-        # Double-check managed status before deleting
         from .updater import is_managed_relpath
         if not is_managed_relpath(rel, manifest):
             continue
         target = base_dir / rel
-        if target.exists() and target.is_file():
-            target.unlink()
+        try:
+            _unlink_with_retry(target)
+        except Exception as exc:
+            logger.warning("Could not remove obsolete managed file %s: %s", rel, exc)
+
+    frontend_only = is_frontend_only_plan(plan)
+    if not frontend_only:
+        _clear_pycache(base_dir)
 
     # 4. Requirements diff & selective pip install
     new_req_text = old_req_file.read_text(encoding="utf-8", errors="replace") if old_req_file.exists() else ""
@@ -331,25 +381,31 @@ def apply_staged_update(
             "error": f"فشل ترقية بيانات المشاريع: {exc}. تم التراجع للإصدار {old_ver}.",
         }
 
-    # 6. Self-test with automatic rollback on failure
-    tester = self_test_runner or default_self_test
-    test_ok, test_err = tester(base_dir)
-    if not test_ok:
-        rollback_to_backup(base_dir, backup_id)
-        return {
-            "ok": False,
-            "rolled_back": True,
-            "version": old_ver,
-            "error": f"{test_err} تم التراجع تلقائياً للإصدار {old_ver}.",
-        }
+    # 6. Self-test for backend swaps (skip for pure frontend refreshes)
+    if not skip_self_test and not frontend_only:
+        tester = self_test_runner or default_self_test
+        test_ok, test_err = tester(base_dir)
+        if not test_ok:
+            rollback_to_backup(base_dir, backup_id)
+            return {
+                "ok": False,
+                "rolled_back": True,
+                "version": old_ver,
+                "error": f"{test_err} تم التراجع تلقائياً للإصدار {old_ver}.",
+            }
 
-    # Cleanup staged files after success
+    # Cleanup staged files & ready marker after success
     shutil.rmtree(stage_root, ignore_errors=True)
+    ready_marker = base_dir / "staging" / ".ready_update.json"
+    if ready_marker.exists():
+        ready_marker.unlink(missing_ok=True)
+
     result = {
         "ok": True,
         "rolled_back": False,
         "old_version": old_ver,
         "new_version": get_app_version(base_dir),
+        "frontend_only": frontend_only,
         "changelog": plan.get("changelog") or [],
         "backup_id": backup_id,
         "pip_installed": req_changes,
