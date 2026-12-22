@@ -250,24 +250,23 @@ def save_motions(project_id: str, motions: Dict[str, Any], projects_root: Option
 def load_motions(project_id: str, projects_root: Optional[Path] = None) -> Dict[str, Any]:
     pdir = get_project_dir(project_id, projects_root)
     data = _read_json(pdir / "motions.json")
-    if not data or not isinstance(data, dict):
-        return {
-            "global_strength": 7,
-            "snap_zoom_pct": 30,
-            "timing_mode": "continuous",
-            "transition_duration": 0.4,
-            "assignments": {},
-        }
-    merged = {
+    defaults: Dict[str, Any] = {
         "global_strength": 7,
         "snap_zoom_pct": 30,
+        "snap_chain_pct": 30,
         "timing_mode": "continuous",
         "transition_duration": 0.4,
+        "custom_transitions": [],
         "assignments": {},
     }
+    if not data or not isinstance(data, dict):
+        return defaults
+    merged = dict(defaults)
     merged.update(data)
     if not isinstance(merged.get("assignments"), dict):
         merged["assignments"] = {}
+    if not isinstance(merged.get("custom_transitions"), list):
+        merged["custom_transitions"] = []
     return merged
 
 

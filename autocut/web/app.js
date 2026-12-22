@@ -38,7 +38,9 @@
     transcript: null,
     cuts: null,
     timeline: null,
-    motions: { global_strength: 7, snap_zoom_pct: 30, timing_mode: "continuous", transition_duration: 0.4, assignments: {} },
+    motions: { global_strength: 7, snap_zoom_pct: 30, snap_chain_pct: 30, timing_mode: "continuous", transition_duration: 0.4, custom_transitions: [], assignments: {} },
+    ffmpegTransitions: [{ id: "cut", label: "قطع (بدون انتقال)" }],
+    ffmpegTransitionsLoaded: false,
     sfxPlan: { master_sfx_pct: 25, max_sfx_pct: 35, ducking_enabled: true, placements: [] },
     sfxLibrary: [],
     sfxLibTotal: 0,
@@ -506,8 +508,10 @@
     state.motions = {
       global_strength: Number(rawMotions.global_strength ?? 7),
       snap_zoom_pct: Number(rawMotions.snap_zoom_pct ?? 30),
+      snap_chain_pct: Number(rawMotions.snap_chain_pct ?? rawMotions.snap_zoom_pct ?? 30),
       timing_mode: rawMotions.timing_mode === "hold_last_10" ? "hold_last_10" : "continuous",
       transition_duration: Number(rawMotions.transition_duration ?? 0.4),
+      custom_transitions: Array.isArray(rawMotions.custom_transitions) ? rawMotions.custom_transitions : [],
       assignments: rawMotions.assignments && typeof rawMotions.assignments === "object" ? rawMotions.assignments : {},
     };
     state.sfxPlan = data.sfx_plan || defaultSfxPlan();
@@ -2216,6 +2220,239 @@
     }
   }
 
+  async function ensureFfmpegTransitionsLoaded() {
+    if (state.ffmpegTransitionsLoaded) return;
+    state.ffmpegTransitionsLoaded = true;
+    try {
+      const data = await api("/api/ffmpeg/transitions");
+      if (data?.ok && Array.isArray(data.transitions) && data.transitions.length) {
+        state.ffmpegTransitions = data.transitions;
+        if (state.view === "motion") render();
+      }
+    } catch {
+      // keep fallback cut
+    }
+  }
+
+  function getMergedTransitionOptions() {
+    const base = Array.isArray(state.ffmpegTransitions) && state.ffmpegTransitions.length
+      ? state.ffmpegTransitions
+      : TRANSITION_OPTIONS_FALLBACK;
+    const customs = Array.isArray(state.motions.custom_transitions) ? state.motions.custom_transitions : [];
+    const seen = new Set(base.map((x) => x.id));
+    const merged = [...base];
+    for (const c of customs) {
+      if (c && c.id && !seen.has(c.id)) {
+        seen.add(c.id);
+        merged.push({ id: c.id, label: `✦ ${c.label} (${c.kind === "expr" ? "كود" : c.code})` });
+      }
+    }
+    return merged;
+  }
+
+  function openMotionAiTransitionsModal(initialTab = "ai") {
+    let activeTab = initialTab;
+    const renderModalBody = () => {
+      const aiCfg = state.globalSettings?.ai_sfx || {};
+      const aiConnected = Boolean(aiCfg.connected);
+      const apiKeyPlaceholder = aiCfg.has_api_key ? "__KEEP__" : "";
+      const selectedModel = aiCfg.model || "gemini-4-hydrogen";
+      const customList = Array.isArray(state.motions.custom_transitions) ? state.motions.custom_transitions : [];
+      const models = [
+        { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen (سريع ومجاني)" },
+        { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash Lite" },
+      ];
+
+      openModal(`
+        <div class="modal-header">
+          <h3 style="margin:0;font-size:16px">إعدادات الـ AI والانتقالات</h3>
+          <button class="btn btn-sm btn-ghost" id="ms2-modal-close">✕</button>
+        </div>
+        <div class="ms2-modal-tabs">
+          <button type="button" class="ms2-small-btn ${activeTab === "ai" ? "active" : ""}" id="ms2-tab-ai">
+            <span class="sfx-ai-status-dot ${aiConnected ? "online" : "offline"}"></span>
+            اتصال الذكاء الاصطناعي المشترك
+          </button>
+          <button type="button" class="ms2-small-btn ${activeTab === "transitions" ? "active" : ""}" id="ms2-tab-tr">
+            إضافة انتقالات بالكود
+          </button>
+        </div>
+
+        ${activeTab === "ai" ? `
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="field-hint" style="margin:0">
+              نفس مفتاح الـ API الواحد يخدم الأداة كلها (ترجمة استوديو الحركات + المؤثرات الصوتية).
+              <strong style="margin-inline-start:6px;color:${aiConnected ? "var(--success)" : "var(--text-2)"}">${aiConnected ? "متصل وجاهز ✓" : "غير متصل بعد"}</strong>
+            </div>
+            <div>
+              <label class="field-label">مفتاح Gemini API المشترك</label>
+              <input type="password" class="input" id="ms2-ai-key-input" value="${esc(apiKeyPlaceholder)}" placeholder="أدخل مفتاح Gemini API..." autocomplete="off" />
+            </div>
+            <div>
+              <label class="field-label">النموذج</label>
+              <select class="select" id="ms2-ai-model-select">
+                ${models.map((m) => `<option value="${esc(m.id)}" ${m.id === selectedModel ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
+              </select>
+            </div>
+            <div style="display:flex;gap:8px;justify-content:flex-end">
+              <button type="button" class="btn btn-sm btn-primary" id="ms2-ai-save-test">اختبار اتصال وحفظ</button>
+            </div>
+            <div id="ms2-ai-test-msg" class="field-hint"></div>
+          </div>
+        ` : `
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <div class="field-hint" style="margin:0">
+              أضف انتقال FFmpeg <span class="mono">xfade</span> مخصّص باسم أو معادلة <span class="mono">expr</span> وسيظهر فوراً في قائمة الانتقالات.
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 120px;gap:8px">
+              <input type="text" class="input" id="ms2-ctr-label" placeholder="اسم الانتقال (مثال: تلاشي دائري)" />
+              <select class="select" id="ms2-ctr-kind">
+                <option value="xfade">اسم xfade</option>
+                <option value="expr">معادلة expr</option>
+              </select>
+            </div>
+            <input type="text" class="input mono" dir="ltr" id="ms2-ctr-code" placeholder="circleopen أو (st(0,P);if(gt(X/W,P),A,B))" />
+            <div style="display:flex;justify-content:flex-end">
+              <button type="button" class="btn btn-sm btn-primary" id="ms2-ctr-add">+ إضافة انتقال</button>
+            </div>
+            <div class="ms2-custom-tr-list">
+              ${customList.length ? customList.map((c, idx) => `
+                <div class="ms2-custom-tr-row">
+                  <div style="min-width:0;flex:1">
+                    <strong>${esc(c.label)}</strong>
+                    <div class="mono" dir="ltr" style="font-size:11px;color:var(--text-2);overflow:hidden;text-overflow:ellipsis">${esc(c.kind)}: ${esc(c.code)}</div>
+                  </div>
+                  <button type="button" class="btn btn-sm btn-ghost" data-del-ctr="${idx}">حذف</button>
+                </div>
+              `).join("") : `<div class="field-hint" style="margin:0">لا توجد انتقالات مخصّصة مضافة بعد.</div>`}
+            </div>
+          </div>
+        `}
+      `);
+
+      document.getElementById("ms2-modal-close")?.addEventListener("click", closeModal);
+      document.getElementById("ms2-tab-ai")?.addEventListener("click", () => { activeTab = "ai"; renderModalBody(); });
+      document.getElementById("ms2-tab-tr")?.addEventListener("click", () => { activeTab = "transitions"; renderModalBody(); });
+
+      const saveTestBtn = document.getElementById("ms2-ai-save-test");
+      if (saveTestBtn) {
+        saveTestBtn.onclick = async () => {
+          const msgEl = document.getElementById("ms2-ai-test-msg");
+          const keyVal = document.getElementById("ms2-ai-key-input")?.value ?? "";
+          const modelVal = document.getElementById("ms2-ai-model-select")?.value ?? "gemini-4-hydrogen";
+          saveTestBtn.disabled = true;
+          if (msgEl) msgEl.textContent = "جاري اختبار الاتصال...";
+          try {
+            const res = await fetch("/api/sfx-ai/test-connection", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ api_key: keyVal, model: modelVal }),
+            });
+            const data = await res.json().catch(() => null);
+            if (!state.globalSettings) state.globalSettings = {};
+            if (res.ok && data?.ok) {
+              state.globalSettings.ai_sfx = {
+                ...(state.globalSettings.ai_sfx || {}),
+                has_api_key: true,
+                model: data.model || modelVal,
+                connected: true,
+              };
+              if (msgEl) msgEl.textContent = "تم الاتصال والحفظ بنجاح ✓";
+              toast("تم ربط مفتاح الـ AI المشترك للأداة كلها ✓", "success");
+              render();
+              renderModalBody();
+            } else {
+              state.globalSettings.ai_sfx = { ...(state.globalSettings.ai_sfx || {}), connected: false };
+              if (msgEl) msgEl.textContent = data?.error || "فشل اختبار الاتصال.";
+              render();
+            }
+          } catch {
+            if (msgEl) msgEl.textContent = "تعذر الاتصال بالخادم.";
+          } finally {
+            saveTestBtn.disabled = false;
+          }
+        };
+      }
+
+      const addCtrBtn = document.getElementById("ms2-ctr-add");
+      if (addCtrBtn) {
+        addCtrBtn.onclick = async () => {
+          const label = (document.getElementById("ms2-ctr-label")?.value || "").trim();
+          const kind = document.getElementById("ms2-ctr-kind")?.value === "expr" ? "expr" : "xfade";
+          const code = (document.getElementById("ms2-ctr-code")?.value || "").trim();
+          if (!label || !code) {
+            toast("أدخل اسم الانتقال والكود أولاً.", "error");
+            return;
+          }
+          if (kind === "xfade" && !/^[a-z0-9_]{2,40}$/.test(code)) {
+            toast("اسم xfade يجب أن يكون بحروف إنجليزية صغيرة وأرقام أو _ فقط.", "error");
+            return;
+          }
+          const cid = `custom_${Date.now()}`;
+          state.motions.custom_transitions = [
+            ...(Array.isArray(state.motions.custom_transitions) ? state.motions.custom_transitions : []),
+            { id: cid, label, kind, code },
+          ];
+          await saveMotionsNow();
+          toast("تم إضافة الانتقال المخصّص ✓", "success");
+          render();
+          renderModalBody();
+        };
+      }
+
+      document.querySelectorAll("[data-del-ctr]").forEach((btn) => {
+        btn.onclick = async () => {
+          const idx = Number(btn.dataset.delCtr);
+          state.motions.custom_transitions = (state.motions.custom_transitions || []).filter((_, i) => i !== idx);
+          await saveMotionsNow();
+          render();
+          renderModalBody();
+        };
+      });
+    };
+    renderModalBody();
+  }
+
+  async function translateScenesFromMotion() {
+    const p = state.project;
+    if (!p || state.sceneTranslationsLoading) return;
+    const btn = document.getElementById("btn-ms2-translate");
+    state.sceneTranslationsLoading = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "جاري الترجمة...";
+    }
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(p.id)}/translate-scenes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => null);
+      if (data?.scene_translations?.items) {
+        state.sceneTranslations = data.scene_translations.items;
+      }
+      if (!res.ok || !data?.ok) {
+        toast(data?.error || "تعذر الترجمة — تأكد من ربط مفتاح الـ AI المشترك.", "error");
+        return;
+      }
+      const tCount = Number(data.translated_count || 0);
+      if (tCount > 0) toast(`تمت ترجمة ${tCount} مشهد للعرض فقط ✓`, "success");
+      else if (data.skipped_arabic) toast("النص بالعربية بالفعل ✓", "info");
+      else toast("الترجمة محدّثة بالفعل ✓", "info");
+      render();
+    } catch {
+      toast("تعذر الاتصال بخدمة الترجمة.", "error");
+    } finally {
+      state.sceneTranslationsLoading = false;
+      const b = document.getElementById("btn-ms2-translate");
+      if (b) {
+        b.disabled = false;
+        b.textContent = "ترجمة تلقائية بالـ AI";
+      }
+    }
+  }
+
   async function playLiveMotionPreview(segId, motionCfg, durationSec, audioOpts = null) {
     stopLiveMotionPreview();
     const imgEl = document.getElementById("stage-preview-img");
@@ -2224,11 +2461,22 @@
     const withAudio = Boolean(audioOpts && audioOpts.withAudio);
     const dir = motionCfg?.type || state.motionTab || "zoom_in";
     const isSnap = SNAP_MOTION_TYPES.has(dir);
-    const fx = Math.max(0, Math.min(1, Number(motionCfg?.x ?? 0.5)));
-    const fy = Math.max(0, Math.min(1, Number(motionCfg?.y ?? 0.5)));
-    const strengthPct = isSnap
-      ? Math.max(5, Math.min(60, Number(motionCfg?.snap_zoom_pct ?? state.motions.snap_zoom_pct ?? 30)))
-      : Math.max(1, Math.min(40, Number(motionCfg?.strength ?? state.motions.global_strength ?? 7)));
+    const rawPts = Array.isArray(motionCfg?.points) && motionCfg.points.length
+      ? motionCfg.points.map((pt) => ({
+          x: Math.max(0, Math.min(1, Number(pt?.x ?? 0.5))),
+          y: Math.max(0, Math.min(1, Number(pt?.y ?? 0.5))),
+        }))
+      : [{
+          x: Math.max(0, Math.min(1, Number(motionCfg?.x ?? 0.5))),
+          y: Math.max(0, Math.min(1, Number(motionCfg?.y ?? 0.5))),
+        }];
+    const fx = rawPts[0].x;
+    const fy = rawPts[0].y;
+    const strengthPct = dir === "snap_chain"
+      ? Math.max(5, Math.min(60, Number(motionCfg?.snap_chain_pct ?? state.motions.snap_chain_pct ?? state.motions.snap_zoom_pct ?? 30)))
+      : dir === "snap_zoom"
+        ? Math.max(5, Math.min(60, Number(motionCfg?.snap_zoom_pct ?? state.motions.snap_zoom_pct ?? 30)))
+        : Math.max(1, Math.min(40, Number(motionCfg?.strength ?? state.motions.global_strength ?? 7)));
     const timingMode = motionCfg?.timing_mode || state.motions.timing_mode || "continuous";
     const startSec = Math.max(0, Number(audioOpts?.startSec || 0));
     const endSec = Math.max(startSec, Number(audioOpts?.endSec || startSec));
@@ -2236,8 +2484,12 @@
     const motionDurMs = sceneDurMs;
     const totalDurMs = sceneDurMs;
 
-    const wZoomed = Math.max(0.4, Math.min(0.99, 1 - strengthPct / 100));
+    const wZoomed = isSnap
+      ? Math.max(0.4, Math.min(0.95, 1 - strengthPct / 100))
+      : Math.max(0.6, Math.min(0.99, 1 - strengthPct / 100));
     const maxScale = 1 / wZoomed;
+    const halfW = wZoomed * 0.5;
+    const clampCenter = (v) => Math.max(halfW, Math.min(1 - halfW, v));
 
     state.liveAnimatingSegId = segId;
     state.liveAnimWithAudio = withAudio;
@@ -2313,7 +2565,6 @@
         toast("لا يوجد ملف صوت مرفوع للمشروع — تم عرض الحركة على المدة المحددة.", "info");
       }
 
-      // Schedule scene SFX placements overlapping [startSec, endSec] simultaneously
       const plan = state.sfxPlan || defaultSfxPlan();
       const sceneEndWindow = endSec > startSec ? endSec : startSec + totalDurMs / 1000;
       const sceneSfx = (plan.placements || []).filter((pl) => {
@@ -2356,11 +2607,11 @@
               src.start(nowCtx + delaySec, offsetIntoClip, maxDurForScene);
               state.liveAnimSfxSources.push(src);
             } catch {
-              // ignore unplayable SFX clip safely
+              // ignore
             }
           }
         } catch {
-          // ignore WebAudio errors safely
+          // ignore
         }
       }
     }
@@ -2385,38 +2636,74 @@
       }
       const rawP = Math.min(1, Math.max(0, elapsed / motionDurMs));
       const p = timingMode === "hold_last_10" ? Math.min(1, rawP / 0.9) : rawP;
-      let s = 1;
-      let tx = 0;
-      let ty = 0;
+      let w = 1;
+      let cx = 0.5;
+      let cy = 0.5;
 
-      if (dir === "snap_zoom" || dir === "snap_chain") {
-        const snapRatio = Math.min(0.45, 200 / motionDurMs);
-        const e = rawP <= snapRatio
-          ? easeOutCubic(rawP / snapRatio)
-          : 1;
-        s = 1 + (maxScale - 1) * e;
-        imgEl.style.transformOrigin = `${(fx * 100).toFixed(1)}% ${(fy * 100).toFixed(1)}%`;
+      if (dir === "snap_chain" && rawPts.length >= 2) {
+        const kCount = rawPts.length;
+        const segF = Math.min(kCount - 1e-6, rawP * kCount);
+        const segIdx = Math.floor(segF);
+        const localP = segF - segIdx;
+        const segDurMs = sceneDurMs / kCount;
+        const segSnapRatio = Math.max(0.05, Math.min(0.55, 200 / Math.max(200, segDurMs)));
+        const e = localP <= segSnapRatio ? easeOutCubic(localP / segSnapRatio) : 1;
+        const cxCurr = clampCenter(rawPts[segIdx].x);
+        const cyCurr = clampCenter(rawPts[segIdx].y);
+        if (segIdx === 0) {
+          w = 1 + (wZoomed - 1) * e;
+          cx = 0.5 + (cxCurr - 0.5) * e;
+          cy = 0.5 + (cyCurr - 0.5) * e;
+        } else {
+          const cxPrev = clampCenter(rawPts[segIdx - 1].x);
+          const cyPrev = clampCenter(rawPts[segIdx - 1].y);
+          w = wZoomed;
+          cx = cxPrev + (cxCurr - cxPrev) * e;
+          cy = cyPrev + (cyCurr - cyPrev) * e;
+        }
+      } else if (dir === "snap_zoom" || dir === "snap_chain") {
+        const snapRatio = Math.max(0.02, Math.min(0.45, 200 / motionDurMs));
+        const e = rawP <= snapRatio ? easeOutCubic(rawP / snapRatio) : 1;
+        const cxT = clampCenter(fx);
+        const cyT = clampCenter(fy);
+        w = 1 + (wZoomed - 1) * e;
+        cx = 0.5 + (cxT - 0.5) * e;
+        cy = 0.5 + (cyT - 0.5) * e;
       } else if (dir === "zoom_in") {
         const e = motionCfg?.ease === false ? p : smoothstep(p);
-        s = 1 + (maxScale - 1) * e;
-        imgEl.style.transformOrigin = `${(fx * 100).toFixed(1)}% ${(fy * 100).toFixed(1)}%`;
+        const cxT = clampCenter(fx);
+        const cyT = clampCenter(fy);
+        w = 1 + (wZoomed - 1) * e;
+        cx = 0.5 + (cxT - 0.5) * e;
+        cy = 0.5 + (cyT - 0.5) * e;
       } else if (dir === "zoom_out") {
         const e = motionCfg?.ease === false ? p : smoothstep(p);
-        s = maxScale - (maxScale - 1) * e;
-        imgEl.style.transformOrigin = `${(fx * 100).toFixed(1)}% ${(fy * 100).toFixed(1)}%`;
+        const cxT = clampCenter(fx);
+        const cyT = clampCenter(fy);
+        w = wZoomed + (1 - wZoomed) * e;
+        cx = cxT + (0.5 - cxT) * e;
+        cy = cyT + (0.5 - cyT) * e;
       } else if (dir === "left") {
         const e = motionCfg?.ease === false ? p : smoothstep(p);
-        s = 1.18;
-        tx = (0.5 - e) * 10;
-        imgEl.style.transformOrigin = `50% ${(fy * 100).toFixed(1)}%`;
+        w = wZoomed;
+        cx = (1 - halfW) + (halfW - (1 - halfW)) * e;
+        cy = clampCenter(fy);
       } else {
         const e = motionCfg?.ease === false ? p : smoothstep(p);
-        s = 1.18;
-        tx = (-0.5 + e) * 10;
-        imgEl.style.transformOrigin = `50% ${(fy * 100).toFixed(1)}%`;
+        w = wZoomed;
+        cx = halfW + ((1 - halfW) - halfW) * e;
+        cy = clampCenter(fy);
       }
 
-      imgEl.style.transform = `translate3d(${tx.toFixed(2)}%, ${ty.toFixed(2)}%, 0) scale(${s.toFixed(4)})`;
+      // Clamp crop center strictly inside [w/2, 1-w/2] so ZERO black edges ever appear
+      const s = 1 / w;
+      const clampedCx = Math.max(w * 0.5, Math.min(1 - w * 0.5, cx));
+      const clampedCy = Math.max(w * 0.5, Math.min(1 - w * 0.5, cy));
+      const tx = (0.5 - clampedCx) * 100;
+      const ty = (0.5 - clampedCy) * 100;
+
+      imgEl.style.transformOrigin = "50% 50%";
+      imgEl.style.transform = `scale(${s.toFixed(4)}) translate3d(${tx.toFixed(3)}%, ${ty.toFixed(3)}%, 0)`;
 
       if (elapsed < totalDurMs && state.liveAnimatingSegId === segId) {
         state.liveAnimRaf = requestAnimationFrame(tick);
@@ -2446,6 +2733,7 @@
   function renderMotion(outlet) {
     stopLiveMotionPreview();
     clearPlayBtnPlayingClass();
+    ensureFfmpegTransitionsLoaded();
     const p = state.project;
     const allImages = getImageItems();
     if (!allImages.length) {
@@ -2461,8 +2749,10 @@
     const assignments = state.motions.assignments || {};
     const globalStrength = Math.max(1, Math.min(40, Number(state.motions.global_strength ?? 7)));
     const globalSnapPct = Math.max(5, Math.min(60, Number(state.motions.snap_zoom_pct ?? 30)));
+    const globalChainPct = Math.max(5, Math.min(60, Number(state.motions.snap_chain_pct ?? globalSnapPct)));
     const globalTimingMode = state.motions.timing_mode === "hold_last_10" ? "hold_last_10" : "continuous";
     const eligible = allImages;
+    const aiConnected = Boolean(state.globalSettings?.ai_sfx?.connected);
 
     let currIdx = eligible.findIndex((x) => Number(x.segment_id) === Number(state.motionCurrentSegId));
     if (currIdx === -1 && eligible.length > 0) {
@@ -2474,13 +2764,15 @@
     const currDurSec = Math.max(0.1, Number(currItem?.duration || 3.5));
     const activeMode = state.motionTab || "zoom_in";
     const effNormalPct = Number(currAssign && !SNAP_MOTION_TYPES.has(currAssign.type) && currAssign.strength != null ? currAssign.strength : globalStrength);
-    const effSnapPct = Number(currAssign && SNAP_MOTION_TYPES.has(currAssign.type) && currAssign.snap_zoom_pct != null ? currAssign.snap_zoom_pct : globalSnapPct);
+    const effSnapPct = Number(currAssign && currAssign.type === "snap_zoom" && currAssign.snap_zoom_pct != null ? currAssign.snap_zoom_pct : globalSnapPct);
+    const effChainPct = Number(currAssign && currAssign.type === "snap_chain" && currAssign.snap_chain_pct != null ? currAssign.snap_chain_pct : globalChainPct);
     const effTimingMode = currAssign?.timing_mode || globalTimingMode;
     const currTrans = String(currAssign?.transition_after || "cut");
     const currPoints = Array.isArray(currAssign?.points) && currAssign.points.length
       ? currAssign.points
       : (currAssign ? [{ x: currAssign.x ?? 0.5, y: currAssign.y ?? 0.5 }] : []);
-    const splitCount = Math.max(1, currPoints.length || (activeMode === "snap_chain" ? 2 : 1));
+    const isChainDisplay = activeMode === "snap_chain" || currAssign?.type === "snap_chain";
+    const splitCount = Math.max(1, currPoints.length || (isChainDisplay ? 2 : 1));
     const splitDurSec = currDurSec / splitCount;
 
     const modeButtonsHtml = MOTION_TABS.map((t) => {
@@ -2496,9 +2788,23 @@
       () => `<span class="ms2-split-chip tabular">${splitDurSec.toFixed(1)} ث</span>`
     ).join("");
 
-    const transOptsHtml = TRANSITION_OPTIONS_FALLBACK.map(
+    const transOptsHtml = getMergedTransitionOptions().map(
       (o) => `<option value="${esc(o.id)}" ${currTrans === o.id ? "selected" : ""}>${esc(o.label)}</option>`
     ).join("");
+
+    const svgLinesHtml = currPoints.length >= 2
+      ? `<svg class="ms2-points-svg" viewBox="0 0 100 100" preserveAspectRatio="none">
+          ${currPoints.slice(0, -1).map((pt, i) => {
+            const nxt = currPoints[i + 1];
+            return `<line x1="${(pt.x * 100).toFixed(2)}" y1="${(pt.y * 100).toFixed(2)}" x2="${(nxt.x * 100).toFixed(2)}" y2="${(nxt.y * 100).toFixed(2)}" stroke="#3B82F6" stroke-width="0.9" stroke-dasharray="2.4 1.8" vector-effect="non-scaling-stroke" />`;
+          }).join("")}
+        </svg>`
+      : "";
+
+    const dotsHtml = currPoints.map((pt, i) => {
+      const showNum = isChainDisplay || currPoints.length > 1;
+      return `<div class="ms2-point-badge" data-dot-idx="${i}" style="left:${(Number(pt.x ?? 0.5) * 100).toFixed(2)}%;top:${(Number(pt.y ?? 0.5) * 100).toFixed(2)}%" title="اسحب لتحريك النقطة">${showNum ? i + 1 : ""}</div>`;
+    }).join("");
 
     outlet.innerHTML = `
       <div class="ms2-wrap">
@@ -2515,15 +2821,20 @@
               </div>
             ` : ""}
           </div>
+          <button type="button" class="ms2-ai-btn" id="btn-ms2-ai-settings">
+            <span class="sfx-ai-status-dot ${aiConnected ? "online" : "offline"}"></span>
+            <span>${aiConnected ? "AI متصل · إعدادات API والانتقالات" : "إعدادات الـ API والانتقالات"}</span>
+          </button>
         </div>
 
         <div class="ms2-toolbar">
           <div class="ms2-mode-group" role="tablist">${modeButtonsHtml}</div>
-          <div class="ms2-top-pct" title="نسبة التحريك للزوم واليمين والشمال (الافتراضي 7%)">
+          <div class="ms2-top-pct" title="نسبة التحريك للزوم واليمين والشمال (الافتراضي 7% — اضغط على الرقم للكتابة مباشرة)">
             <span>نسبة التحريك</span>
             <div class="ms2-stepper">
               <button type="button" class="ms2-step-btn" id="btn-normal-pct-minus" aria-label="تقليل نسبة التحريك">−</button>
-              <span class="ms2-step-val tabular" id="normal-pct-val">${Math.round(effNormalPct)}%</span>
+              <input type="number" class="ms2-step-input tabular" id="normal-pct-input" min="1" max="40" step="1" value="${Math.round(effNormalPct)}" aria-label="نسبة التحريك" />
+              <span class="ms2-step-unit">%</span>
               <button type="button" class="ms2-step-btn" id="btn-normal-pct-plus" aria-label="زيادة نسبة التحريك">+</button>
             </div>
           </div>
@@ -2545,9 +2856,8 @@
                       <span>● تشغيل حي</span>
                       <span id="live-anim-label" class="mono"></span>
                     </div>
-                    ${currAssign ? `
-                      <div class="focus-dot" id="focus-dot" style="left:${(Number(currAssign.x ?? 0.5) * 100).toFixed(2)}%;top:${(Number(currAssign.y ?? 0.5) * 100).toFixed(2)}%" title="اسحب لتحريك النقطة أو انقر عليها للحذف"></div>
-                    ` : ""}
+                    ${svgLinesHtml}
+                    ${dotsHtml}
                   </div>
                 </div>
 
@@ -2573,12 +2883,25 @@
                 <button type="button" class="ms2-timing-btn ${effTimingMode === "hold_last_10" ? "active" : ""}" data-timing="hold_last_10">تتحرك وتثبت في آخر 10%</button>
               </div>
 
-              <div class="ms2-card ms2-card-row">
-                <div class="ms2-card-title">قرب الخاطفة</div>
-                <div class="ms2-stepper">
-                  <button type="button" class="ms2-step-btn" id="btn-snap-pct-minus" aria-label="تقليل قرب الخاطفة">−</button>
-                  <span class="ms2-step-val tabular" id="snap-pct-val">${Math.round(effSnapPct)}%</span>
-                  <button type="button" class="ms2-step-btn" id="btn-snap-pct-plus" aria-label="زيادة قرب الخاطفة">+</button>
+              <div class="ms2-card ms2-snap-rows">
+                <div class="ms2-card-title">نسبة التقريب (الخاطفة والشبكية)</div>
+                <div class="ms2-snap-row">
+                  <span class="ms2-snap-row-label">قرب الخاطفة</span>
+                  <div class="ms2-stepper">
+                    <button type="button" class="ms2-step-btn" id="btn-snap-pct-minus" aria-label="تقليل قرب الخاطفة">−</button>
+                    <input type="number" class="ms2-step-input tabular" id="snap-pct-input" min="5" max="60" step="1" value="${Math.round(effSnapPct)}" aria-label="قرب الخاطفة" />
+                    <span class="ms2-step-unit">%</span>
+                    <button type="button" class="ms2-step-btn" id="btn-snap-pct-plus" aria-label="زيادة قرب الخاطفة">+</button>
+                  </div>
+                </div>
+                <div class="ms2-snap-row">
+                  <span class="ms2-snap-row-label">قرب الوصل</span>
+                  <div class="ms2-stepper">
+                    <button type="button" class="ms2-step-btn" id="btn-chain-pct-minus" aria-label="تقليل قرب الوصل">−</button>
+                    <input type="number" class="ms2-step-input tabular" id="chain-pct-input" min="5" max="60" step="1" value="${Math.round(effChainPct)}" aria-label="قرب الوصل" />
+                    <span class="ms2-step-unit">%</span>
+                    <button type="button" class="ms2-step-btn" id="btn-chain-pct-plus" aria-label="زيادة قرب الوصل">+</button>
+                  </div>
                 </div>
               </div>
 
@@ -2591,13 +2914,19 @@
                 <div class="ms2-card-title">الانتقال للمشهد التالي</div>
                 <select class="ms2-select" id="ms2-transition-select">${transOptsHtml}</select>
                 <button type="button" class="ms2-apply-all-btn" id="btn-apply-transition-all">طبّق على كل المشاهد</button>
+                <button type="button" class="ms2-trans-manage-btn" id="btn-ms2-add-trans-code">+ إضافة انتقال بالكود</button>
               </div>
             </aside>
           </div>
 
-          <div class="ms2-caption-bar ${capLines.origLine || capLines.arLine ? "" : "hidden"}" id="motion-scene-caption">
-            ${capLines.origLine ? `<div class="motion-caption-orig" dir="auto">${esc(capLines.origLine)}</div>` : ""}
-            ${capLines.arLine ? `<div class="motion-caption-ar" dir="rtl">${esc(capLines.arLine)}</div>` : ""}
+          <div class="ms2-caption-bar" id="motion-scene-caption">
+            <div class="ms2-caption-texts">
+              ${capLines.origLine ? `<div class="motion-caption-orig" dir="auto">${esc(capLines.origLine)}</div>` : `<div class="motion-caption-orig" style="color:var(--text-2)">لا يوجد نص لهذا المشهد</div>`}
+              ${capLines.arLine ? `<div class="motion-caption-ar" dir="rtl">${esc(capLines.arLine)}</div>` : ""}
+            </div>
+            <button type="button" class="ms2-translate-btn" id="btn-ms2-translate" ${state.sceneTranslationsLoading ? "disabled" : ""}>
+              ${state.sceneTranslationsLoading ? "جاري الترجمة..." : "ترجمة تلقائية بالـ AI"}
+            </button>
           </div>
         ` : ""}
 
@@ -2626,43 +2955,90 @@
       });
     }
 
-    outlet.querySelectorAll("[data-mtab]").forEach((btn) => {
-      btn.onclick = () => {
-        state.motionTab = btn.dataset.mtab;
-        state.previewVideoUrl = null;
+    document.getElementById("btn-ms2-ai-settings")?.addEventListener("click", () => openMotionAiTransitionsModal("ai"));
+    document.getElementById("btn-ms2-add-trans-code")?.addEventListener("click", () => openMotionAiTransitionsModal("transitions"));
+    document.getElementById("btn-ms2-translate")?.addEventListener("click", translateScenesFromMotion);
+
+    const applyModeAndAutoPreview = async (mType, forcePlay = true) => {
+      state.motionTab = mType;
+      state.previewVideoUrl = null;
+      if (currItem) {
+        const k = String(currItem.segment_id);
+        const existing = assignments[k] || {};
+        const pts = Array.isArray(existing.points) && existing.points.length
+          ? existing.points
+          : [{ x: Number(existing.x ?? 0.5), y: Number(existing.y ?? 0.5) }];
+        state.motionHistory.push({ segId: currItem.segment_id, sidKey: k, prev: assignments[k] ? JSON.parse(JSON.stringify(assignments[k])) : null });
+        assignments[k] = {
+          ...existing,
+          type: mType,
+          x: pts[0].x,
+          y: pts[0].y,
+          points: mType === "snap_chain" ? pts : [pts[0]],
+          strength: existing.strength ?? globalStrength,
+          snap_zoom_pct: existing.snap_zoom_pct ?? globalSnapPct,
+          snap_chain_pct: existing.snap_chain_pct ?? globalChainPct,
+          timing_mode: existing.timing_mode || globalTimingMode,
+          ease: existing.ease !== false,
+        };
+        state.motions.assignments = assignments;
         render();
-      };
+        await saveMotionsNow();
+        if (forcePlay) {
+          const freshAssign = state.motions.assignments[k];
+          const shouldPlay = mType !== "snap_chain" || (Array.isArray(freshAssign?.points) && freshAssign.points.length >= 1);
+          if (shouldPlay) playLiveMotionPreview(currItem.segment_id, freshAssign, currDurSec, { withAudio: false });
+        }
+      } else {
+        render();
+      }
+    };
+
+    outlet.querySelectorAll("[data-mtab]").forEach((btn) => {
+      btn.onclick = () => applyModeAndAutoPreview(btn.dataset.mtab, btn.dataset.mtab !== "snap_chain");
     });
 
-    const adjustNormalPct = async (delta) => {
-      const next = Math.max(1, Math.min(40, Math.round(effNormalPct + delta)));
+    const setNormalPct = async (rawVal) => {
+      const next = Math.max(1, Math.min(40, Math.round(Number(rawVal) || 7)));
       state.motions.global_strength = next;
       if (currItem && assignments[String(currItem.segment_id)] && !SNAP_MOTION_TYPES.has(assignments[String(currItem.segment_id)].type)) {
         assignments[String(currItem.segment_id)].strength = next;
       }
-      const valEl = document.getElementById("normal-pct-val");
-      if (valEl) valEl.textContent = `${next}%`;
+      const inp = document.getElementById("normal-pct-input");
+      if (inp) inp.value = String(next);
       await saveMotionsNow();
     };
-    const normalMinus = document.getElementById("btn-normal-pct-minus");
-    const normalPlus = document.getElementById("btn-normal-pct-plus");
-    if (normalMinus) normalMinus.onclick = () => adjustNormalPct(-1);
-    if (normalPlus) normalPlus.onclick = () => adjustNormalPct(1);
+    document.getElementById("btn-normal-pct-minus")?.addEventListener("click", () => setNormalPct(effNormalPct - 1));
+    document.getElementById("btn-normal-pct-plus")?.addEventListener("click", () => setNormalPct(effNormalPct + 1));
+    document.getElementById("normal-pct-input")?.addEventListener("change", (e) => setNormalPct(e.target.value));
 
-    const adjustSnapPct = async (delta) => {
-      const next = Math.max(5, Math.min(60, Math.round(effSnapPct + delta)));
+    const setSnapPct = async (rawVal) => {
+      const next = Math.max(5, Math.min(60, Math.round(Number(rawVal) || 30)));
       state.motions.snap_zoom_pct = next;
-      if (currItem && assignments[String(currItem.segment_id)] && SNAP_MOTION_TYPES.has(assignments[String(currItem.segment_id)].type)) {
+      if (currItem && assignments[String(currItem.segment_id)] && assignments[String(currItem.segment_id)].type === "snap_zoom") {
         assignments[String(currItem.segment_id)].snap_zoom_pct = next;
       }
-      const valEl = document.getElementById("snap-pct-val");
-      if (valEl) valEl.textContent = `${next}%`;
+      const inp = document.getElementById("snap-pct-input");
+      if (inp) inp.value = String(next);
       await saveMotionsNow();
     };
-    const snapMinus = document.getElementById("btn-snap-pct-minus");
-    const snapPlus = document.getElementById("btn-snap-pct-plus");
-    if (snapMinus) snapMinus.onclick = () => adjustSnapPct(-5);
-    if (snapPlus) snapPlus.onclick = () => adjustSnapPct(5);
+    document.getElementById("btn-snap-pct-minus")?.addEventListener("click", () => setSnapPct(effSnapPct - 5));
+    document.getElementById("btn-snap-pct-plus")?.addEventListener("click", () => setSnapPct(effSnapPct + 5));
+    document.getElementById("snap-pct-input")?.addEventListener("change", (e) => setSnapPct(e.target.value));
+
+    const setChainPct = async (rawVal) => {
+      const next = Math.max(5, Math.min(60, Math.round(Number(rawVal) || 30)));
+      state.motions.snap_chain_pct = next;
+      if (currItem && assignments[String(currItem.segment_id)] && assignments[String(currItem.segment_id)].type === "snap_chain") {
+        assignments[String(currItem.segment_id)].snap_chain_pct = next;
+      }
+      const inp = document.getElementById("chain-pct-input");
+      if (inp) inp.value = String(next);
+      await saveMotionsNow();
+    };
+    document.getElementById("btn-chain-pct-minus")?.addEventListener("click", () => setChainPct(effChainPct - 5));
+    document.getElementById("btn-chain-pct-plus")?.addEventListener("click", () => setChainPct(effChainPct + 5));
+    document.getElementById("chain-pct-input")?.addEventListener("change", (e) => setChainPct(e.target.value));
 
     outlet.querySelectorAll("[data-timing]").forEach((btn) => {
       btn.onclick = async () => {
@@ -2742,6 +3118,7 @@
             y: 0.5,
             strength: globalStrength,
             snap_zoom_pct: globalSnapPct,
+            snap_chain_pct: globalChainPct,
             timing_mode: globalTimingMode,
             ease: true,
           };
@@ -2781,6 +3158,7 @@
               y: 0.5,
               strength: globalStrength,
               snap_zoom_pct: globalSnapPct,
+              snap_chain_pct: globalChainPct,
               timing_mode: globalTimingMode,
               ease: true,
               transition_after: assignments[sidKey]?.transition_after || "cut",
@@ -2801,80 +3179,97 @@
       }
 
       const stageBox = document.getElementById("stage-image-box");
-      const dotEl = document.getElementById("focus-dot");
-
       if (stageBox) {
-        let dragging = false;
-        let movedDuringDrag = false;
-
-        const setPointFromClient = (clientX, clientY, pushUndo = true) => {
+        stageBox.onclick = async (e) => {
+          if (e.target && e.target.closest && e.target.closest("[data-dot-idx]")) return;
           const rect = stageBox.getBoundingClientRect();
-          const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-          const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-          if (pushUndo) {
-            state.motionHistory.push({
-              sidKey,
-              prev: assignments[sidKey] ? { ...assignments[sidKey] } : null,
-            });
-          }
+          const nx = Number(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)).toFixed(4));
+          const ny = Number(Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)).toFixed(4));
           const existing = assignments[sidKey] || {};
           const mType = state.motionTab || "zoom_in";
+          state.motionHistory.push({
+            sidKey,
+            prev: assignments[sidKey] ? JSON.parse(JSON.stringify(assignments[sidKey])) : null,
+          });
+          let nextPts;
+          if (mType === "snap_chain") {
+            const basePts = Array.isArray(existing.points) && existing.points.length
+              ? [...existing.points]
+              : (existing.x != null ? [{ x: existing.x, y: existing.y }] : []);
+            nextPts = [...basePts, { x: nx, y: ny }];
+          } else {
+            nextPts = [{ x: nx, y: ny }];
+          }
           assignments[sidKey] = {
             ...existing,
             type: mType,
-            x: Number(nx.toFixed(4)),
-            y: Number(ny.toFixed(4)),
-            strength: SNAP_MOTION_TYPES.has(mType) ? (existing.strength ?? globalStrength) : (existing.strength ?? globalStrength),
+            x: nextPts[0].x,
+            y: nextPts[0].y,
+            points: nextPts,
+            strength: existing.strength ?? globalStrength,
             snap_zoom_pct: existing.snap_zoom_pct ?? globalSnapPct,
+            snap_chain_pct: existing.snap_chain_pct ?? globalChainPct,
             timing_mode: existing.timing_mode || globalTimingMode,
             ease: existing.ease !== false,
           };
           state.motions.assignments = assignments;
-        };
-
-        stageBox.onclick = async (e) => {
-          if (e.target === dotEl) return;
-          setPointFromClient(e.clientX, e.clientY, true);
           render();
           await saveMotionsNow();
+          playLiveMotionPreview(currItem.segment_id, assignments[sidKey], currDurSec, { withAudio: false });
         };
 
-        if (dotEl) {
+        stageBox.querySelectorAll("[data-dot-idx]").forEach((dotEl) => {
+          let dragging = false;
+          let moved = false;
+          const dIdx = Number(dotEl.dataset.dotIdx);
           dotEl.onmousedown = (e) => {
             e.stopPropagation();
             dragging = true;
-            movedDuringDrag = false;
+            moved = false;
             state.motionHistory.push({
               sidKey,
-              prev: assignments[sidKey] ? { ...assignments[sidKey] } : null,
+              prev: assignments[sidKey] ? JSON.parse(JSON.stringify(assignments[sidKey])) : null,
             });
           };
-          window.onmousemove = (e) => {
+          dotEl.onclick = (e) => e.stopPropagation();
+          const onMove = (e) => {
             if (!dragging) return;
-            movedDuringDrag = true;
-            setPointFromClient(e.clientX, e.clientY, false);
-            dotEl.style.left = `${(assignments[sidKey].x * 100).toFixed(2)}%`;
-            dotEl.style.top = `${(assignments[sidKey].y * 100).toFixed(2)}%`;
+            moved = true;
+            const rect = stageBox.getBoundingClientRect();
+            const nx = Number(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)).toFixed(4));
+            const ny = Number(Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)).toFixed(4));
+            const cur = assignments[sidKey];
+            if (!cur) return;
+            const pts = Array.isArray(cur.points) && cur.points.length ? [...cur.points] : [{ x: cur.x, y: cur.y }];
+            if (pts[dIdx]) pts[dIdx] = { x: nx, y: ny };
+            cur.points = pts;
+            cur.x = pts[0].x;
+            cur.y = pts[0].y;
+            dotEl.style.left = `${(nx * 100).toFixed(2)}%`;
+            dotEl.style.top = `${(ny * 100).toFixed(2)}%`;
           };
-          window.onmouseup = async () => {
+          const onUp = async () => {
             if (!dragging) return;
             dragging = false;
-            window.onmousemove = null;
-            window.onmouseup = null;
-            if (!movedDuringDrag) {
-              delete assignments[sidKey];
+            window.removeEventListener("mousemove", onMove);
+            window.removeEventListener("mouseup", onUp);
+            if (moved) {
               render();
+              await saveMotionsNow();
             }
-            await saveMotionsNow();
           };
-        }
+          dotEl.addEventListener("mousedown", () => {
+            window.addEventListener("mousemove", onMove);
+            window.addEventListener("mouseup", onUp);
+          });
+        });
       }
 
       const clearBtn = document.getElementById("btn-clear-dot");
       if (clearBtn) {
         clearBtn.onclick = async () => {
           if (!assignments[sidKey]) return;
-          state.motionHistory.push({ sidKey, prev: { ...assignments[sidKey] } });
+          state.motionHistory.push({ sidKey, prev: JSON.parse(JSON.stringify(assignments[sidKey])) });
           delete assignments[sidKey];
           render();
           await saveMotionsNow();
@@ -2885,14 +3280,48 @@
 
   window.addEventListener("keydown", async (e) => {
     if (state.view !== "motion" || !state.project) return;
-    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    const ae = document.activeElement;
+    if (ae && (["INPUT", "TEXTAREA", "SELECT"].includes(ae.tagName) || ae.isContentEditable)) return;
 
-    const eligible = getEligibleImagesForTab(state.motionTab);
+    const eligible = getImageItems();
     const currIdx = eligible.findIndex((x) => Number(x.segment_id) === Number(state.motionCurrentSegId));
     const currItem = currIdx >= 0 ? eligible[currIdx] : null;
     const assignments = state.motions.assignments || {};
+    const code = e.code || "";
 
-    if (e.key === "ArrowLeft" || e.key === "Enter" || e.key.toLowerCase() === "s") {
+    const quickAssignAndPreview = async (mType, autoPlay = true) => {
+      state.motionTab = mType;
+      if (currItem) {
+        const k = String(currItem.segment_id);
+        const existing = assignments[k] || {};
+        const pts = Array.isArray(existing.points) && existing.points.length
+          ? existing.points
+          : [{ x: Number(existing.x ?? 0.5), y: Number(existing.y ?? 0.5) }];
+        state.motionHistory.push({ sidKey: k, prev: assignments[k] ? JSON.parse(JSON.stringify(assignments[k])) : null });
+        assignments[k] = {
+          ...existing,
+          type: mType,
+          x: pts[0].x,
+          y: pts[0].y,
+          points: mType === "snap_chain" ? pts : [pts[0]],
+          strength: existing.strength ?? Number(state.motions.global_strength ?? 7),
+          snap_zoom_pct: existing.snap_zoom_pct ?? Number(state.motions.snap_zoom_pct ?? 30),
+          snap_chain_pct: existing.snap_chain_pct ?? Number(state.motions.snap_chain_pct ?? 30),
+          timing_mode: existing.timing_mode || state.motions.timing_mode || "continuous",
+          ease: existing.ease !== false,
+        };
+        state.motions.assignments = assignments;
+        render();
+        await saveMotionsNow();
+        if (autoPlay) {
+          playLiveMotionPreview(currItem.segment_id, assignments[k], Math.max(0.1, Number(currItem.duration || 3.5)), { withAudio: false });
+        }
+      } else {
+        render();
+      }
+    };
+
+    if (e.key === "ArrowLeft" || e.key === "Enter") {
       e.preventDefault();
       if (currIdx >= 0 && currIdx < eligible.length - 1) {
         state.motionCurrentSegId = eligible[currIdx + 1].segment_id;
@@ -2906,19 +3335,36 @@
         state.previewVideoUrl = null;
         render();
       }
-    } else if (e.key === " ") {
+    } else if (code === "Space" || e.key === " ") {
       e.preventDefault();
       document.getElementById("btn-play-motion-audio")?.click();
+    } else if (code === "KeyW" && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      await quickAssignAndPreview("zoom_in", true);
+    } else if (code === "KeyS" && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      await quickAssignAndPreview("zoom_out", true);
+    } else if (code === "KeyA" && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      await quickAssignAndPreview("left", true);
+    } else if (code === "KeyD" && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      await quickAssignAndPreview("right", true);
+    } else if ((code === "ShiftLeft" || code === "ShiftRight") && !e.repeat) {
+      await quickAssignAndPreview("snap_zoom", true);
+    } else if (code === "KeyR" && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      await quickAssignAndPreview("snap_chain", false);
     } else if (e.key === "Delete" || e.key === "Backspace") {
       if (currItem && assignments[String(currItem.segment_id)]) {
         e.preventDefault();
         const sidKey = String(currItem.segment_id);
-        state.motionHistory.push({ sidKey, prev: { ...assignments[sidKey] } });
+        state.motionHistory.push({ sidKey, prev: JSON.parse(JSON.stringify(assignments[sidKey])) });
         delete assignments[sidKey];
         render();
         await saveMotionsNow();
       }
-    } else if (e.key.toLowerCase() === "z") {
+    } else if (code === "KeyZ") {
       const last = state.motionHistory.pop();
       if (last) {
         if (last.prev) assignments[last.sidKey] = last.prev;
@@ -2926,10 +3372,13 @@
         render();
         await saveMotionsNow();
       }
-    } else if (["1", "2", "3", "4", "5"].includes(e.key)) {
-      state.motionTab = MOTION_TABS[Number(e.key) - 1].id;
-      state.previewVideoUrl = null;
-      render();
+    } else if (["1", "2", "3", "4", "5", "6"].includes(e.key)) {
+      const idx = Number(e.key) - 1;
+      if (MOTION_TABS[idx]) {
+        state.motionTab = MOTION_TABS[idx].id;
+        state.previewVideoUrl = null;
+        render();
+      }
     }
   });
 

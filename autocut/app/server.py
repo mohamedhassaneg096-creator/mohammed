@@ -849,8 +849,34 @@ async def api_update_cut_start(project_id: str, seg_id: int, payload: Dict[str, 
     return {"ok": True, "cuts": cuts, "timeline": timeline}
 
 
+@app.get("/api/ffmpeg/transitions")
+def api_ffmpeg_transitions() -> Dict[str, Any]:
+    """Dynamically list all xfade transitions supported by the installed FFmpeg binary."""
+    import re as _re
+    import subprocess as _sp
+    from .tools_discovery import get_ffmpeg_bin as _ffbin
+
+    out = [{"id": "cut", "label": "قطع (بدون انتقال)"}]
+    try:
+        res = _sp.run([_ffbin(), "-hide_banner", "-h", "filter=xfade"], capture_output=True, text=True, timeout=6)
+        txt = (res.stdout or "") + "\n" + (res.stderr or "")
+        seen = {"cut"}
+        for line in txt.splitlines():
+            m = _re.match(r"^\s+([a-z0-9_]+)\s+\d+\s+\.\.FV", line)
+            if m:
+                tid = m.group(1)
+                if tid not in seen:
+                    seen.add(tid)
+                    out.append({"id": tid, "label": tid})
+    except Exception:
+        pass
+    return {"ok": True, "transitions": out}
+
+
 @app.put("/api/projects/{project_id}/motions")
 async def api_save_motions(project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    import re as _re
+
     timing_mode = str(payload.get("timing_mode") or "continuous")
     if timing_mode not in ("continuous", "hold_last_10"):
         timing_mode = "continuous"
@@ -867,11 +893,37 @@ async def api_save_motions(project_id: str, payload: Dict[str, Any]) -> Dict[str
         snap_pct = float(payload.get("snap_zoom_pct", 30))
     except (TypeError, ValueError):
         snap_pct = 30.0
+    try:
+        chain_pct = float(payload.get("snap_chain_pct", snap_pct))
+    except (TypeError, ValueError):
+        chain_pct = snap_pct
+
+    raw_custom = payload.get("custom_transitions")
+    clean_custom: List[Dict[str, str]] = []
+    if isinstance(raw_custom, list):
+        for item in raw_custom[:60]:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "").strip()[:60]
+            kind = "expr" if item.get("kind") == "expr" else "xfade"
+            code = str(item.get("code") or "").strip()[:300]
+            if not label or not code:
+                continue
+            if kind == "xfade" and not _re.match(r"^[a-z0-9_]{2,40}$", code):
+                continue
+            if kind == "expr" and any(ch in code for ch in (";", "\n", "\r", "`", "$")):
+                continue
+            cid = str(item.get("id") or f"custom_{len(clean_custom) + 1}")
+            cid = _re.sub(r"[^a-zA-Z0-9_\-]", "", cid)[:48] or f"custom_{len(clean_custom) + 1}"
+            clean_custom.append({"id": cid, "label": label, "kind": kind, "code": code})
+
     motions = {
         "global_strength": max(1.0, min(40.0, g_strength)),
         "snap_zoom_pct": max(5.0, min(60.0, snap_pct)),
+        "snap_chain_pct": max(5.0, min(60.0, chain_pct)),
         "timing_mode": timing_mode,
         "transition_duration": round(trans_dur, 2),
+        "custom_transitions": clean_custom,
         "assignments": payload.get("assignments") or {},
     }
     save_motions(project_id, motions)

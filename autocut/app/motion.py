@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 from .project import logger
 from .tools_discovery import get_ffmpeg_bin
 
-VALID_DIRECTIONS = ("zoom_in", "zoom_out", "left", "right", "snap_zoom")
+VALID_DIRECTIONS = ("zoom_in", "zoom_out", "left", "right", "snap_zoom", "snap_chain")
 
 
 def smoothstep(t: float) -> float:
@@ -28,12 +28,26 @@ def clamp(val: float, lo: float, hi: float) -> float:
 
 
 def _snap_curve(p: float, snap_ratio: float) -> float:
-    """Fast punch-in snap curve: reaches ~92% zoom inside snap_ratio, then gently creeps to 1.0."""
-    sr = clamp(snap_ratio, 0.12, 0.65)
+    """Fast ~0.2s punch-in snap curve reaching full target cleanly with zero overshoot."""
+    sr = clamp(snap_ratio, 0.02, 0.50)
     if p <= sr:
-        return 0.92 * ease_out_cubic(p / sr)
-    tail = (p - sr) / max(1e-6, 1.0 - sr)
-    return 0.92 + 0.08 * smoothstep(tail)
+        return ease_out_cubic(p / max(1e-6, sr))
+    return 1.0
+
+
+def _normalize_points(
+    points: Optional[List[Dict[str, Any]]],
+    focus_x: float,
+    focus_y: float,
+) -> List[tuple[float, float]]:
+    out: List[tuple[float, float]] = []
+    if points and isinstance(points, list):
+        for pt in points:
+            if isinstance(pt, dict):
+                out.append((clamp(float(pt.get("x", 0.5)), 0.0, 1.0), clamp(float(pt.get("y", 0.5)), 0.0, 1.0)))
+    if not out:
+        out.append((clamp(focus_x, 0.0, 1.0), clamp(focus_y, 0.0, 1.0)))
+    return out
 
 
 def compute_crop_trajectory(
@@ -44,78 +58,103 @@ def compute_crop_trajectory(
     frame_count: int,
     ease: bool = True,
     fps: int = 30,
+    timing_mode: str = "continuous",
+    points: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, float]]:
     """
     Compute normalized [0..1] float crop rectangles (x, y, w, h, cx, cy, zoom)
-    for every frame. Used both for OpenCV sub-pixel rendering and trajectory verification tests.
+    for every frame. Guarantees zero black edges even when clicking image corners/edges.
     """
     if direction not in VALID_DIRECTIONS:
         raise ValueError(f"Unsupported motion direction: {direction}")
 
-    strength = clamp(strength_pct / 100.0, 0.03, 0.45)
-    # snap_zoom ("حركة خاطفة") punches deeper (~1.4x strength) for a snappy impact
-    if direction == "snap_zoom":
-        w_zoomed = clamp(1.0 - min(0.48, strength * 1.45), 0.48, 0.92)
+    is_snap = direction in ("snap_zoom", "snap_chain")
+    if is_snap:
+        strength = clamp(strength_pct / 100.0, 0.05, 0.60)
+        w_zoomed = clamp(1.0 - strength, 0.40, 0.95)
     else:
-        # Target window size relative to full frame: 15% strength -> 0.85 window (1.176x zoom)
-        w_zoomed = clamp(1.0 - strength, 0.55, 0.96)
+        strength = clamp(strength_pct / 100.0, 0.01, 0.40)
+        w_zoomed = clamp(1.0 - strength, 0.60, 0.99)
 
+    half_w_zoomed = w_zoomed * 0.5
     fx = clamp(focus_x, 0.0, 1.0)
     fy = clamp(focus_y, 0.0, 1.0)
+    pts = _normalize_points(points, fx, fy)
 
     n = max(1, int(frame_count))
     denom = max(1, n - 1)
-    snap_ratio = clamp((max(4.0, fps * 0.55)) / denom, 0.14, 0.50)
+    dur_sec = max(0.25, denom / float(max(1, fps)))
+    snap_ratio = clamp(0.20 / dur_sec, 0.02, 0.45)
+    hold_last = timing_mode == "hold_last_10"
     traj: List[Dict[str, float]] = []
 
     for i in range(n):
-        p = (i / float(denom)) if n > 1 else 0.0
-        if direction == "snap_zoom":
-            e = _snap_curve(p, snap_ratio)
-            half_w = w_zoomed * 0.5
-            cx_t = clamp(fx, half_w, 1.0 - half_w)
-            cy_t = clamp(fy, half_w, 1.0 - half_w)
+        raw_p = (i / float(denom)) if n > 1 else 0.0
+        p = min(1.0, raw_p / 0.90) if hold_last else raw_p
+
+        if direction == "snap_chain" and len(pts) >= 2:
+            k_count = len(pts)
+            seg_f = min(k_count - 1e-6, raw_p * k_count)
+            seg_idx = int(seg_f)
+            local_p = seg_f - seg_idx
+            seg_dur = dur_sec / k_count
+            seg_snap_ratio = clamp(0.20 / max(0.2, seg_dur), 0.05, 0.55)
+            e = _snap_curve(local_p, seg_snap_ratio)
+            tx, ty = pts[seg_idx]
+            cx_curr = clamp(tx, half_w_zoomed, 1.0 - half_w_zoomed)
+            cy_curr = clamp(ty, half_w_zoomed, 1.0 - half_w_zoomed)
+            if seg_idx == 0:
+                w = 1.0 + (w_zoomed - 1.0) * e
+                cx = 0.5 + (cx_curr - 0.5) * e
+                cy = 0.5 + (cy_curr - 0.5) * e
+            else:
+                px, py = pts[seg_idx - 1]
+                cx_prev = clamp(px, half_w_zoomed, 1.0 - half_w_zoomed)
+                cy_prev = clamp(py, half_w_zoomed, 1.0 - half_w_zoomed)
+                w = w_zoomed
+                cx = cx_prev + (cx_curr - cx_prev) * e
+                cy = cy_prev + (cy_curr - cy_prev) * e
+        elif direction in ("snap_zoom", "snap_chain"):
+            e = _snap_curve(raw_p, snap_ratio)
+            tx, ty = pts[0]
+            cx_t = clamp(tx, half_w_zoomed, 1.0 - half_w_zoomed)
+            cy_t = clamp(ty, half_w_zoomed, 1.0 - half_w_zoomed)
             w = 1.0 + (w_zoomed - 1.0) * e
             cx = 0.5 + (cx_t - 0.5) * e
             cy = 0.5 + (cy_t - 0.5) * e
         else:
             e = smoothstep(p) if ease else p
             if direction == "zoom_in":
-                half_w = w_zoomed * 0.5
-                cx_t = clamp(fx, half_w, 1.0 - half_w)
-                cy_t = clamp(fy, half_w, 1.0 - half_w)
+                cx_t = clamp(fx, half_w_zoomed, 1.0 - half_w_zoomed)
+                cy_t = clamp(fy, half_w_zoomed, 1.0 - half_w_zoomed)
                 w = 1.0 + (w_zoomed - 1.0) * e
                 cx = 0.5 + (cx_t - 0.5) * e
                 cy = 0.5 + (cy_t - 0.5) * e
             elif direction == "zoom_out":
-                half_w = w_zoomed * 0.5
-                cx_t = clamp(fx, half_w, 1.0 - half_w)
-                cy_t = clamp(fy, half_w, 1.0 - half_w)
+                cx_t = clamp(fx, half_w_zoomed, 1.0 - half_w_zoomed)
+                cy_t = clamp(fy, half_w_zoomed, 1.0 - half_w_zoomed)
                 w = w_zoomed + (1.0 - w_zoomed) * e
                 cx = cx_t + (0.5 - cx_t) * e
                 cy = cy_t + (0.5 - cy_t) * e
             elif direction == "left":
-                # Camera pans toward the left (center moves from right edge toward left edge)
                 w = w_zoomed
-                half_w = w * 0.5
-                cx_start = 1.0 - half_w
-                cx_end = half_w
+                cx_start = 1.0 - half_w_zoomed
+                cx_end = half_w_zoomed
                 cx = cx_start + (cx_end - cx_start) * e
-                cy = clamp(fy, half_w, 1.0 - half_w)
+                cy = clamp(fy, half_w_zoomed, 1.0 - half_w_zoomed)
             else:  # right
                 w = w_zoomed
-                half_w = w * 0.5
-                cx_start = half_w
-                cx_end = 1.0 - half_w
+                cx_start = half_w_zoomed
+                cx_end = 1.0 - half_w_zoomed
                 cx = cx_start + (cx_end - cx_start) * e
-                cy = clamp(fy, half_w, 1.0 - half_w)
+                cy = clamp(fy, half_w_zoomed, 1.0 - half_w_zoomed)
 
         h = w
         x = clamp(cx - w * 0.5, 0.0, 1.0 - w)
         y = clamp(cy - h * 0.5, 0.0, 1.0 - h)
         traj.append({
             "frame": i,
-            "progress": p,
+            "progress": raw_p,
             "eased": e,
             "x": x,
             "y": y,
@@ -159,42 +198,76 @@ def _zoompan_expr(
     out_w: int,
     out_h: int,
     fps: int,
+    timing_mode: str = "continuous",
+    points: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """
-    Build FFmpeg zoompan filter string using smoothstep (or rapid snap_zoom) easing on an 8000px-wide canvas.
-    Pre-upscaling to 8000px wide reduces zoompan integer crop rounding to sub-0.25px in 1080p!
+    Build FFmpeg zoompan filter string using smoothstep / ~0.2s snap_zoom / multi-point snap_chain
+    with clamped crop bounds to guarantee zero black edges.
     """
-    strength = clamp(strength_pct / 100.0, 0.03, 0.45)
-    if direction == "snap_zoom":
-        w_zoomed = clamp(1.0 - min(0.48, strength * 1.45), 0.48, 0.92)
+    is_snap = direction in ("snap_zoom", "snap_chain")
+    if is_snap:
+        strength = clamp(strength_pct / 100.0, 0.05, 0.60)
+        w_zoomed = clamp(1.0 - strength, 0.40, 0.95)
     else:
-        w_zoomed = clamp(1.0 - strength, 0.55, 0.96)
+        strength = clamp(strength_pct / 100.0, 0.01, 0.40)
+        w_zoomed = clamp(1.0 - strength, 0.60, 0.99)
 
     z_max = 1.0 / w_zoomed
     half_w = w_zoomed * 0.5
     fx = clamp(focus_x, 0.0, 1.0)
     fy = clamp(focus_y, 0.0, 1.0)
+    pts = _normalize_points(points, fx, fy)
 
     denom = max(1, frame_count - 1)
-    p_expr = f"(on/{denom})"
+    dur_sec = max(0.25, denom / float(max(1, fps)))
+    raw_p = f"(on/{denom})"
+    p_expr = f"min(1,{raw_p}/0.9)" if timing_mode == "hold_last_10" else raw_p
 
-    if direction == "snap_zoom":
-        # Fast snap phase over first ~0.55s (clamped ratio), then slight hold drift
-        snap_ratio = clamp((max(4.0, fps * 0.55)) / denom, 0.14, 0.50)
+    if direction == "snap_chain" and len(pts) >= 2:
+        k_count = len(pts)
+        seg_dur = dur_sec / k_count
+        seg_sr = clamp(0.20 / max(0.2, seg_dur), 0.05, 0.55)
+        w_expr = f"{w_zoomed:.6f}"
+        cx_expr = f"{clamp(pts[-1][0], half_w, 1.0 - half_w):.6f}"
+        cy_expr = f"{clamp(pts[-1][1], half_w, 1.0 - half_w):.6f}"
+        for idx in range(k_count - 1, -1, -1):
+            t0 = idx / float(k_count)
+            t1 = (idx + 1) / float(k_count)
+            lp = f"(({raw_p}-{t0:.6f})*{k_count})"
+            u1 = f"(1-({lp}/{seg_sr:.6f}))"
+            le = f"if(lte({lp},{seg_sr:.6f}),1-{u1}*{u1}*{u1},1)"
+            cx_curr = clamp(pts[idx][0], half_w, 1.0 - half_w)
+            cy_curr = clamp(pts[idx][1], half_w, 1.0 - half_w)
+            if idx == 0:
+                seg_w = f"(1+({w_zoomed:.6f}-1)*{le})"
+                seg_cx = f"(0.5+({cx_curr:.6f}-0.5)*{le})"
+                seg_cy = f"(0.5+({cy_curr:.6f}-0.5)*{le})"
+            else:
+                cx_prev = clamp(pts[idx - 1][0], half_w, 1.0 - half_w)
+                cy_prev = clamp(pts[idx - 1][1], half_w, 1.0 - half_w)
+                seg_w = f"{w_zoomed:.6f}"
+                seg_cx = f"({cx_prev:.6f}+({cx_curr:.6f}-{cx_prev:.6f})*{le})"
+                seg_cy = f"({cy_prev:.6f}+({cy_curr:.6f}-{cy_prev:.6f})*{le})"
+            w_expr = f"if(lt({raw_p},{t1:.6f}),{seg_w},{w_expr})"
+            cx_expr = f"if(lt({raw_p},{t1:.6f}),{seg_cx},{cx_expr})"
+            cy_expr = f"if(lt({raw_p},{t1:.6f}),{seg_cy},{cy_expr})"
+        z_expr = f"(1/({w_expr}))"
+        x_expr = f"max(0,min(iw-iw*({w_expr}),iw*(({cx_expr})-({w_expr})/2)))"
+        y_expr = f"max(0,min(ih-ih*({w_expr}),ih*(({cy_expr})-({w_expr})/2)))"
+    elif direction in ("snap_zoom", "snap_chain"):
+        snap_ratio = clamp(0.20 / dur_sec, 0.02, 0.45)
         sr_s = f"{snap_ratio:.6f}"
-        # t1 = 1 - p/sr -> ease_out = 1 - t1^3
-        t1 = f"(1-({p_expr}/{sr_s}))"
-        snap_e = f"(0.92*(1-{t1}*{t1}*{t1}))"
-        tail_e = f"(0.92+0.08*(({p_expr}-{sr_s})/(1-{sr_s})))"
-        e_expr = f"if(lte({p_expr},{sr_s}),{snap_e},{tail_e})"
-        cx_t = clamp(fx, half_w, 1.0 - half_w)
-        cy_t = clamp(fy, half_w, 1.0 - half_w)
+        t1 = f"(1-({raw_p}/{sr_s}))"
+        e_expr = f"if(lte({raw_p},{sr_s}),1-{t1}*{t1}*{t1},1)"
+        cx_t = clamp(pts[0][0], half_w, 1.0 - half_w)
+        cy_t = clamp(pts[0][1], half_w, 1.0 - half_w)
         w_e = f"(1+({w_zoomed:.6f}-1)*{e_expr})"
         z_expr = f"(1/{w_e})"
         cx_e = f"(0.5+({cx_t:.6f}-0.5)*{e_expr})"
         cy_e = f"(0.5+({cy_t:.6f}-0.5)*{e_expr})"
-        x_expr = f"iw*({cx_e}-{w_e}/2)"
-        y_expr = f"ih*({cy_e}-{w_e}/2)"
+        x_expr = f"max(0,min(iw-iw*{w_e},iw*({cx_e}-{w_e}/2)))"
+        y_expr = f"max(0,min(ih-ih*{w_e},ih*({cy_e}-{w_e}/2)))"
     elif direction == "zoom_in":
         e_expr = f"({p_expr}*{p_expr}*(3-2*{p_expr}))" if ease else p_expr
         cx_t = clamp(fx, half_w, 1.0 - half_w)
@@ -203,8 +276,8 @@ def _zoompan_expr(
         z_expr = f"(1/{w_e})"
         cx_e = f"(0.5+({cx_t:.6f}-0.5)*{e_expr})"
         cy_e = f"(0.5+({cy_t:.6f}-0.5)*{e_expr})"
-        x_expr = f"iw*({cx_e}-{w_e}/2)"
-        y_expr = f"ih*({cy_e}-{w_e}/2)"
+        x_expr = f"max(0,min(iw-iw*{w_e},iw*({cx_e}-{w_e}/2)))"
+        y_expr = f"max(0,min(ih-ih*{w_e},ih*({cy_e}-{w_e}/2)))"
     elif direction == "zoom_out":
         e_expr = f"({p_expr}*{p_expr}*(3-2*{p_expr}))" if ease else p_expr
         cx_t = clamp(fx, half_w, 1.0 - half_w)
@@ -213,8 +286,8 @@ def _zoompan_expr(
         z_expr = f"(1/{w_e})"
         cx_e = f"({cx_t:.6f}+(0.5-{cx_t:.6f})*{e_expr})"
         cy_e = f"({cy_t:.6f}+(0.5-{cy_t:.6f})*{e_expr})"
-        x_expr = f"iw*({cx_e}-{w_e}/2)"
-        y_expr = f"ih*({cy_e}-{w_e}/2)"
+        x_expr = f"max(0,min(iw-iw*{w_e},iw*({cx_e}-{w_e}/2)))"
+        y_expr = f"max(0,min(ih-ih*{w_e},ih*({cy_e}-{w_e}/2)))"
     elif direction == "left":
         e_expr = f"({p_expr}*{p_expr}*(3-2*{p_expr}))" if ease else p_expr
         cy_c = clamp(fy, half_w, 1.0 - half_w)
@@ -222,8 +295,8 @@ def _zoompan_expr(
         cx_end = half_w
         z_expr = f"{z_max:.6f}"
         cx_e = f"({cx_start:.6f}+({cx_end:.6f}-{cx_start:.6f})*{e_expr})"
-        x_expr = f"iw*({cx_e}-{half_w:.6f})"
-        y_expr = f"ih*{cy_c - half_w:.6f}"
+        x_expr = f"max(0,min(iw-iw*{w_zoomed:.6f},iw*({cx_e}-{half_w:.6f})))"
+        y_expr = f"max(0,min(ih-ih*{w_zoomed:.6f},ih*{cy_c - half_w:.6f}))"
     else:  # right
         e_expr = f"({p_expr}*{p_expr}*(3-2*{p_expr}))" if ease else p_expr
         cy_c = clamp(fy, half_w, 1.0 - half_w)
@@ -231,8 +304,8 @@ def _zoompan_expr(
         cx_end = 1.0 - half_w
         z_expr = f"{z_max:.6f}"
         cx_e = f"({cx_start:.6f}+({cx_end:.6f}-{cx_start:.6f})*{e_expr})"
-        x_expr = f"iw*({cx_e}-{half_w:.6f})"
-        y_expr = f"ih*{cy_c - half_w:.6f}"
+        x_expr = f"max(0,min(iw-iw*{w_zoomed:.6f},iw*({cx_e}-{half_w:.6f})))"
+        y_expr = f"max(0,min(ih-ih*{w_zoomed:.6f},ih*{cy_c - half_w:.6f}))"
 
     return (
         f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':"
@@ -287,7 +360,14 @@ def render_image_motion_clip(
         direction = "zoom_in"
     fx = float(motion.get("x", 0.5))
     fy = float(motion.get("y", 0.5))
-    strength = float(motion.get("strength") if motion.get("strength") is not None else global_strength)
+    if direction == "snap_chain":
+        strength = float(motion.get("snap_chain_pct") if motion.get("snap_chain_pct") is not None else motion.get("snap_zoom_pct", 30.0))
+    elif direction == "snap_zoom":
+        strength = float(motion.get("snap_zoom_pct") if motion.get("snap_zoom_pct") is not None else 30.0)
+    else:
+        strength = float(motion.get("strength") if motion.get("strength") is not None else global_strength)
+    timing_mode = str(motion.get("timing_mode") or "continuous")
+    points = motion.get("points") if isinstance(motion.get("points"), list) else None
     ease = bool(motion.get("ease", True))
 
     upscale_w = 8000
@@ -305,6 +385,8 @@ def render_image_motion_clip(
         out_w=width,
         out_h=height,
         fps=fps,
+        timing_mode=timing_mode,
+        points=points,
     )
 
     vf = (
@@ -373,14 +455,22 @@ def render_image_motion_opencv(
 
     ih, iw = img.shape[:2]
     direction = motion["type"]
+    if direction == "snap_chain":
+        strength_val = float(motion.get("snap_chain_pct") if motion.get("snap_chain_pct") is not None else motion.get("snap_zoom_pct", 30.0))
+    elif direction == "snap_zoom":
+        strength_val = float(motion.get("snap_zoom_pct") if motion.get("snap_zoom_pct") is not None else 30.0)
+    else:
+        strength_val = float(motion.get("strength") if motion.get("strength") is not None else global_strength)
     traj = compute_crop_trajectory(
         direction=direction,
         focus_x=float(motion.get("x", 0.5)),
         focus_y=float(motion.get("y", 0.5)),
-        strength_pct=float(motion.get("strength") if motion.get("strength") is not None else global_strength),
+        strength_pct=strength_val,
         frame_count=frame_count,
         ease=bool(motion.get("ease", True)),
         fps=fps,
+        timing_mode=str(motion.get("timing_mode") or "continuous"),
+        points=motion.get("points") if isinstance(motion.get("points"), list) else None,
     )
 
     thread_args = ["-threads", str(ffmpeg_threads)] if ffmpeg_threads and ffmpeg_threads > 0 else []
