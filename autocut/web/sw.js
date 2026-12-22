@@ -1,4 +1,4 @@
-const CACHE_NAME = "autocut-pwa-v1.4.7-r2";
+const CACHE_NAME = "autocut-pwa-v1.4.8";
 const SHELL_ASSETS = [
   "/",
   "/index.html",

@@ -302,7 +302,10 @@ def save_sfx_plan(
         except (TypeError, ValueError):
             continue
         lib_entry = by_id.get(sfx_id) or {}
-        sanitized.append({
+        raw_src = str(pl.get("source") or "manual").strip()
+        if raw_src not in ("ai", "manual", "motion_graphics"):
+            raw_src = "manual"
+        entry: Dict[str, Any] = {
             "id": str(pl.get("id") or f"pl_{uuid.uuid4().hex[:8]}"),
             "sfx_id": sfx_id,
             "sfx_name": str(lib_entry.get("name") or pl.get("sfx_name") or sfx_id),
@@ -310,9 +313,14 @@ def save_sfx_plan(
             "after_word": str(pl.get("after_word") or "").strip(),
             "volume_pct": vol,
             "duration": float(lib_entry.get("duration") or pl.get("duration") or 1.5),
-            "source": "ai" if pl.get("source") == "ai" else "manual",
+            "source": raw_src,
             "reason": str(pl.get("reason") or "").strip(),
-        })
+        }
+        if pl.get("motion_item_id"):
+            entry["motion_item_id"] = str(pl["motion_item_id"]).strip()
+        if raw_src == "motion_graphics":
+            entry["locked"] = True
+        sanitized.append(entry)
 
     sanitized.sort(key=lambda x: x["time_sec"])
     plan["placements"] = sanitized

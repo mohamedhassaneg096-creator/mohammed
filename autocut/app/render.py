@@ -523,6 +523,35 @@ def export_timeline_video(
         emit(f"جاري تركيب وتصيير المشهد #{sid}...")
         motion = assignments.get(str(sid)) if it["scene_type"] == "image" else None
         res = render_single_clip(it, cache_dir, settings, motion, global_strength, ffmpeg_threads=threads)
+        # Stage 5: composite approved Motion Graphics alpha overlay AFTER camera motion
+        # so zoom/pan/snap_zoom/snap_chain never move or warp the overlay.
+        try:
+            from .motion_graphics import composite_overlay_onto_clip, has_approved_motion_graphic
+            mg_item = has_approved_motion_graphic(project_id, sid, projects_root=projects_root)
+            if mg_item:
+                mg_comp_cached = Path(str(mg_item.get("comp_cache_path") or "")) if mg_item.get("comp_cache_path") else None
+                ov_path = Path(str(mg_item["overlay_path"]))
+                mg_hash = hashlib.sha256(
+                    f"{res['cache_key']}:{ov_path.name}:{mg_item.get('start_offset_sec')}:{mg_item.get('duration_sec')}".encode("utf-8")
+                ).hexdigest()[:16]
+                final_mg_clip = cache_dir / "motion_graphics" / f"exp_{sid}_{mg_hash}.mp4"
+                if final_mg_clip.exists() and final_mg_clip.stat().st_size > 1000:
+                    res = dict(res, clip_path=final_mg_clip)
+                elif mg_comp_cached and mg_comp_cached.exists() and mg_comp_cached.stat().st_size > 1000 and res.get("cached"):
+                    res = dict(res, clip_path=mg_comp_cached)
+                else:
+                    composite_overlay_onto_clip(
+                        base_clip_path=Path(res["clip_path"]),
+                        overlay_webm_path=ov_path,
+                        out_mp4_path=final_mg_clip,
+                        start_offset_sec=float(mg_item.get("start_offset_sec") or 0.0),
+                        duration_sec=float(mg_item.get("duration_sec") or 2.8),
+                        ffmpeg_threads=threads,
+                    )
+                    res = dict(res, clip_path=final_mg_clip, cached=False)
+        except Exception as exc:
+            logger.exception("Motion graphics overlay composite skipped on scene %s: %s", sid, exc)
+            raise RuntimeError(f"فشل دمج طبقة الموشن المعتمدة للمشهد #{sid}: {exc}") from exc
         if not res["cached"] and rest_delay > 0:
             time.sleep(rest_delay)
         return res

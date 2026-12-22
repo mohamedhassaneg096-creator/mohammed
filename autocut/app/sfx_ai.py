@@ -720,3 +720,145 @@ def translate_scenes_ai(
         )
 
     return out
+
+
+def _tiny_probe_png_bytes() -> bytes:
+    """Create a valid 16x16 dark-blue PNG in pure stdlib Python for real AI vision testing."""
+    import struct
+    import zlib
+
+    width, height = 16, 16
+    raw_rows = b"".join(b"\x00" + (b"\x20\x60\xd0" * width) for _ in range(height))
+
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        c = ctype + data
+        return struct.pack("!I", len(data)) + c + struct.pack("!I", zlib.crc32(c) & 0xFFFFFFFF)
+
+    ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw_rows)) + chunk(b"IEND", b"")
+
+
+def _call_llm_vision(
+    *,
+    provider: str = "gemini",
+    api_key: str = "",
+    model: str = "",
+    base_url: str = "",
+    prompt: str,
+    image_bytes: bytes,
+    mime_type: str = "image/jpeg",
+    json_mode: bool = False,
+    timeout: float = 40.0,
+) -> str:
+    """Send a single image + prompt to Google AI Studio (Gemini) or OpenAI-compatible FreeLLM."""
+    import base64
+
+    prov = normalize_provider(provider)
+    key = (api_key or "").strip()
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+
+    if prov == "freellm":
+        endpoint = normalize_base_url(base_url)
+        headers = _openai_headers(key)
+        payload: Dict[str, Any] = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                    ],
+                }
+            ],
+            "temperature": 0.2,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        try:
+            resp = _http_json(
+                f"{endpoint}/chat/completions",
+                method="POST",
+                headers=headers,
+                payload=payload,
+                timeout=timeout,
+            )
+        except RuntimeError:
+            if json_mode and "response_format" in payload:
+                payload.pop("response_format", None)
+                resp = _http_json(
+                    f"{endpoint}/chat/completions",
+                    method="POST",
+                    headers=headers,
+                    payload=payload,
+                    timeout=timeout,
+                )
+            else:
+                raise
+        return _extract_openai_text(resp)
+
+    if not key:
+        raise ValueError("يرجى إدخال وحفظ مفتاح Google AI Studio (Gemini) أولاً.")
+
+    candidates = [item["id"] for item in FREE_LLM_MODELS]
+    req_model = (model or "").strip()
+    if req_model in candidates:
+        candidates.remove(req_model)
+        candidates.insert(0, req_model)
+
+    last_err: Optional[Exception] = None
+    for chosen in candidates:
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": mime_type, "data": b64}},
+                    ]
+                }
+            ]
+        }
+        if json_mode:
+            payload["generationConfig"] = {"responseMimeType": "application/json"}
+        try:
+            resp = _http_json(
+                f"{GEMINI_API_BASE}/models/{chosen}:generateContent",
+                method="POST",
+                headers={"x-goog-api-key": key},
+                payload=payload,
+                timeout=timeout,
+            )
+            return _extract_gemini_text(resp)
+        except ValueError:
+            raise
+        except (RuntimeError, ConnectionError) as exc:
+            last_err = exc
+            continue
+    raise last_err or RuntimeError("النموذج الحالي لم يستجب لطلب تحليل الصورة.")
+
+
+def test_ai_vision_capability(
+    api_key: str = "",
+    model: str = "",
+    provider: str = "gemini",
+    base_url: str = "",
+) -> Dict[str, Any]:
+    """Actually test whether the configured AI endpoint accepts and responds to image input."""
+    try:
+        png_bytes = _tiny_probe_png_bytes()
+        reply = _call_llm_vision(
+            provider=provider,
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            prompt="What dominant color is this tiny image? Reply with one short word only.",
+            image_bytes=png_bytes,
+            mime_type="image/png",
+            json_mode=False,
+            timeout=25.0,
+        )
+        if not (reply or "").strip():
+            return {"ok": False, "error": "أعاد الخادم رداً فارغاً عند اختبار الصورة."}
+        return {"ok": True, "message": "يقبل الصور ويرد بنجاح ✓"}
+    except (ValueError, ConnectionError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+

@@ -408,11 +408,21 @@ export const SfxStage: React.FC<SfxStageProps> = ({
         setAiStatusMsg({ ok: false, text: data.error || 'تعذر توزيع المؤثرات.' });
         return;
       }
-      const nextPlacements = (data.placements || []) as SfxPlacement[];
-      setSfxPlan((prev) => clampSfxPlan({ ...prev, placements: nextPlacements }));
-      setSelectedPlacementId(nextPlacements[0]?.id || null);
+      const nextAiPlacements = ((data.placements || []) as SfxPlacement[]).map((p) => ({
+        ...p,
+        source: p.source || ('ai' as const),
+      }));
+      const keptMotion = sfxPlan.placements.filter((p) => p.source === 'motion_graphics' || p.locked);
+      const merged = [...keptMotion, ...nextAiPlacements].sort((a, b) => a.timeSec - b.timeSec);
+      setSfxPlan((prev) => clampSfxPlan({ ...prev, placements: merged }));
+      setSelectedPlacementId(merged[0]?.id || null);
       setAiWarnings(Array.isArray(data.ignoredWarnings) ? data.ignoredWarnings : []);
-      setAiStatusMsg({ ok: true, text: `تم توزيع ${nextPlacements.length} مؤثر بالذكاء الاصطناعي ✓` });
+      setAiStatusMsg({
+        ok: true,
+        text: keptMotion.length
+          ? `تم توزيع ${merged.length} مؤثر (مع حماية ${keptMotion.length} من الموشن 🔒)`
+          : `تم توزيع ${merged.length} مؤثر بالذكاء الاصطناعي ✓`,
+      });
     } catch {
       setAiStatusMsg({ ok: false, text: 'تعذر إكمال التوزيع الذكي للمؤثرات.' });
     } finally {
@@ -430,7 +440,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div>
           <h1 className="text-xl sm:text-2xl font-bold">
-            5. استوديو المؤثرات الصوتية ({sfxPlan.placements.length} مؤثر على الخط الزمني)
+            6. استوديو المؤثرات الصوتية ({sfxPlan.placements.length} مؤثر على الخط الزمني)
           </h1>
           <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
             معاينة كاملة مع صوت الراوي والمؤثرات قبل الرندر، وتايم لاين متعدد المسارات مع خفض تلقائي لحماية وضوح الصوت.
@@ -445,7 +455,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
             className="min-h-[44px] sm:min-h-0 flex-1 sm:flex-initial px-4 py-2.5 sm:py-2 rounded-xl border text-sm font-medium cursor-pointer"
             style={{ background: 'var(--bg-surface)', borderColor: 'var(--border)' }}
           >
-            → تعديل الحركات
+            → الموشن
           </button>
           <button
             onClick={() => {
@@ -627,7 +637,10 @@ export const SfxStage: React.FC<SfxStageProps> = ({
           {sfxPlan.placements.length > 0 && (
             <button
               onClick={() => {
-                setSfxPlan((prev) => ({ ...prev, placements: [] }));
+                setSfxPlan((prev) => ({
+                  ...prev,
+                  placements: prev.placements.filter((p) => p.source === 'motion_graphics' || p.locked),
+                }));
                 setSelectedPlacementId(null);
               }}
               className="px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer"
@@ -794,7 +807,7 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                       touchAction: 'none',
                     }}
                   >
-                    <span className="truncate">🔊 {pl.sfxName}</span>
+                    <span className="truncate">{pl.source === 'motion_graphics' || pl.locked ? '🔒' : '🔊'} {pl.sfxName}</span>
                     <span className="font-mono text-[10px]">{pl.volumePct}%</span>
                   </div>
                 );
@@ -810,6 +823,11 @@ export const SfxStage: React.FC<SfxStageProps> = ({
           >
             <div className="flex items-center gap-2 flex-wrap">
               <strong>المؤثر المحدد: {selectedPlacement.sfxName}</strong>
+              {(selectedPlacement.source === 'motion_graphics' || selectedPlacement.locked) && (
+                <span className="px-2 py-0.5 rounded-md font-semibold text-[11px]" style={{ background: 'rgba(108,155,255,0.18)', color: 'var(--accent)' }}>
+                  🔒 من الموشن
+                </span>
+              )}
               <span className="font-mono">{selectedPlacement.timeSec.toFixed(2)}s</span>
               {selectedPlacement.reason && (
                 <span style={{ color: 'var(--text-muted)' }}>({selectedPlacement.reason})</span>
@@ -870,20 +888,26 @@ export const SfxStage: React.FC<SfxStageProps> = ({
                 />
                 <span className="font-mono tabular-nums">{selectedPlacement.volumePct}%</span>
               </label>
-              <button
-                onClick={() => {
-                  setSfxPlan((prev) => ({
-                    ...prev,
-                    placements: prev.placements.filter((x) => x.id !== selectedPlacement.id),
-                  }));
-                  setSelectedPlacementId(null);
-                }}
-                className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-2.5 sm:py-1 rounded-lg border text-red-400 cursor-pointer inline-flex items-center gap-1"
-                style={{ borderColor: 'var(--danger-text)' }}
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                حذف
-              </button>
+              {selectedPlacement.source === 'motion_graphics' || selectedPlacement.locked ? (
+                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  محمي — لإزالته احذفه من مرحلة الموشن
+                </span>
+              ) : (
+                <button
+                  onClick={() => {
+                    setSfxPlan((prev) => ({
+                      ...prev,
+                      placements: prev.placements.filter((x) => x.id !== selectedPlacement.id),
+                    }));
+                    setSelectedPlacementId(null);
+                  }}
+                  className="min-h-[44px] sm:min-h-0 px-3.5 py-2 sm:px-2.5 sm:py-1 rounded-lg border text-red-400 cursor-pointer inline-flex items-center gap-1"
+                  style={{ borderColor: 'var(--danger-text)' }}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  حذف
+                </button>
+              )}
             </div>
           </div>
         ) : (

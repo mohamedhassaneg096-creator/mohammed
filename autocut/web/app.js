@@ -30,7 +30,7 @@
   };
 
   const state = {
-    view: "home", // home | inputs | cuts | scenes | motion | sfx | export | review
+    view: "home", // home | inputs | cuts | scenes | motion | motion_graphics | sfx | export | review
     theme: "blue_night",
     health: null,
     projects: [],
@@ -96,6 +96,18 @@
     updatePollTimer: null,
     updateTestResult: null,
     backups: [],
+    motionGraphics: { version: 1, template_scope: "date_badge", items: [], last_scan_at: "" },
+    mgTemplateSfx: { date_badge: { sfx_id: "", volume_pct: 25 } },
+    mgPreflight: null,
+    mgPreflightLoading: false,
+    mgPreflightRanPid: null,
+    mgInstallingRemotion: false,
+    mgAnalyzing: false,
+    mgRenderJob: null,
+    mgRenderPollTimer: null,
+    mgShowAddBox: false,
+    mgSfxPickerItems: [],
+    mgSfxPickerLoaded: false,
   };
 
   // ---------- IndexedDB Local Auto-Save (preserves draft/motions/cuts offline) ----------
@@ -466,7 +478,7 @@
     revBtn.classList.toggle("hidden", !hasOutput);
     revArrow.classList.toggle("hidden", !hasOutput);
 
-    const order = ["inputs", "cuts", "scenes", "motion", "sfx", "export", "review"];
+    const order = ["inputs", "cuts", "scenes", "motion", "motion_graphics", "sfx", "export", "review"];
     const currIdx = order.indexOf(state.view);
     stepper.querySelectorAll(".step-btn").forEach((btn) => {
       const st = btn.dataset.stage;
@@ -479,6 +491,9 @@
   async function navigate(view) {
     if (state.view === "motion" && view !== "motion") {
       stopLiveMotionPreview();
+    }
+    if (state.view === "motion_graphics" && view !== "motion_graphics") {
+      stopMgPolling();
     }
     if (state.view === "sfx" && view !== "sfx") {
       stopSfxPreview();
@@ -526,6 +541,18 @@
       assignments: rawMotions.assignments && typeof rawMotions.assignments === "object" ? rawMotions.assignments : {},
     };
     state.sfxPlan = data.sfx_plan || defaultSfxPlan();
+    state.motionGraphics = data.motion_graphics || { version: 1, template_scope: "date_badge", items: [], last_scan_at: "" };
+    state.mgPreflight = null;
+    state.mgPreflightRanPid = null;
+    state.mgPreflightLoading = false;
+    state.mgInstallingRemotion = false;
+    state.mgAnalyzing = false;
+    state.mgRenderJob = null;
+    if (state.mgRenderPollTimer) {
+      clearInterval(state.mgRenderPollTimer);
+      state.mgRenderPollTimer = null;
+    }
+    state.mgShowAddBox = false;
     state.sceneTranslations = data.scene_translations?.items || {};
     state.sceneTranslationsLoading = false;
     state.sceneTranslationsAttemptedPid = null;
@@ -540,6 +567,7 @@
     state.companions = null;
     try {
       state.globalSettings = await api("/api/settings/global");
+      state.mgTemplateSfx = state.globalSettings?.motion_graphics_sfx || { date_badge: { sfx_id: "", volume_pct: 25 } };
     } catch {
       // ignore non-blocking settings fetch
     }
@@ -3753,7 +3781,564 @@
     }
   });
 
-  // ---------- Screen 5: Sound Effects (SFX) Stage ----------
+  // ---------- Screen 5: Motion Graphics (Remotion DateBadge Milestone) ----------
+  function stopMgPolling() {
+    if (state.mgRenderPollTimer) {
+      clearInterval(state.mgRenderPollTimer);
+      state.mgRenderPollTimer = null;
+    }
+  }
+
+  async function loadMgSfxPickerOnce() {
+    if (state.mgSfxPickerLoaded) return;
+    try {
+      const res = await api("/api/sfx-library?limit=500");
+      state.mgSfxPickerItems = res.items || [];
+    } catch {
+      state.mgSfxPickerItems = [];
+    } finally {
+      state.mgSfxPickerLoaded = true;
+    }
+  }
+
+  async function runMgPreflight(runRemote = true) {
+    if (!state.project) return;
+    state.mgPreflightLoading = true;
+    state.mgPreflightRanPid = state.project.id;
+    render();
+    try {
+      const res = await apiJson(`/api/projects/${state.project.id}/motion-graphics/preflight`, "POST", {
+        run_remote_probes: Boolean(runRemote),
+      });
+      state.mgPreflight = res;
+    } catch (err) {
+      state.mgPreflight = {
+        ok: false,
+        ready: false,
+        checks: [{
+          id: "request_error",
+          label: "فحص الجاهزية",
+          ok: false,
+          problem: "تعذر تنفيذ فحص الجاهزية.",
+          reason: err.message || "خطأ غير متوقع",
+          action: "تأكد أن السيرفر يعمل ثم اضغط «أعد الفحص».",
+        }],
+        report_text: `AutoCut Motion Graphics Preflight Error: ${err.message || err}`,
+      };
+    } finally {
+      state.mgPreflightLoading = false;
+      if (state.view === "motion_graphics") render();
+    }
+  }
+
+  function startMgRenderPolling(jobId) {
+    stopMgPolling();
+    state.mgRenderPollTimer = setInterval(async () => {
+      try {
+        const res = await api(`/api/motion-graphics/jobs/${encodeURIComponent(jobId)}`);
+        state.mgRenderJob = res.job;
+        if (res.motion_graphics) state.motionGraphics = res.motion_graphics;
+        if (res.job?.status === "done" || res.job?.status === "error") {
+          stopMgPolling();
+          const hasErr = res.job?.errors && Object.keys(res.job.errors).length > 0;
+          toast(res.job.message || (hasErr ? "اكتمل مع بعض الأخطاء." : "اكتمل تركيب المشاهد ✓"), hasErr ? "warning" : "success");
+        }
+        if (state.view === "motion_graphics") render();
+      } catch {
+        stopMgPolling();
+      }
+    }, 900);
+  }
+
+  function mgMatchBadgeHtml(status) {
+    if (status === "exact") return `<span class="mg-badge mg-badge-ok">دقيق ✓</span>`;
+    if (status === "spoken_words") return `<span class="mg-badge mg-badge-ok">منطوق بالحروف ✓</span>`;
+    if (status === "manual") return `<span class="mg-badge mg-badge-muted">توقيت يدوي</span>`;
+    return `<span class="mg-badge mg-badge-warn">⚠ لم أجد الكلمة — حدد التوقيت يدوياً</span>`;
+  }
+
+  function renderMotionGraphics(outlet) {
+    const p = state.project;
+    if (!p) return;
+
+    if (!state.mgSfxPickerLoaded) {
+      loadMgSfxPickerOnce().then(() => {
+        if (state.view === "motion_graphics") renderMotionGraphics(outlet);
+      });
+    }
+    if (state.mgPreflightRanPid !== p.id && !state.mgPreflightLoading) {
+      runMgPreflight(true);
+    }
+
+    const mg = state.motionGraphics || { items: [] };
+    const items = Array.isArray(mg.items) ? mg.items : [];
+    const pf = state.mgPreflight;
+    const checks = pf?.checks || [];
+    const isReady = Boolean(pf?.ready);
+    const segs = state.cuts?.segments || [];
+    const dateTplSfx = (state.mgTemplateSfx?.date_badge) || { sfx_id: "", volume_pct: 25 };
+    const job = state.mgRenderJob;
+    const isRendering = job?.status === "running";
+    const enabledCount = items.filter((it) => it.enabled !== false && it.status !== "approved").length;
+    const approvedCount = items.filter((it) => it.status === "approved").length;
+
+    outlet.innerHTML = `
+      <div class="mg-workspace">
+        <div class="section-header">
+          <div>
+            <h1 class="section-title">5. الموشن جرافيك (<span class="tabular">${approvedCount}/${items.length}</span> مثبّت)</h1>
+            <p class="section-subtitle">أول تجربة بقالب واحد (<strong>التاريخ بأيقونة</strong>) على مشهد واحد — يظهر مع نطق التاريخ بخط عربي متصل وثابت فوق حركة الكاميرا.</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn" id="btn-mg-back-motion">→ الحركات</button>
+            <button class="btn btn-primary btn-lg" id="btn-mg-go-sfx">المتابعة إلى المؤثرات الصوتية ←</button>
+          </div>
+        </div>
+
+        <!-- 1. Automatic Pre-flight Checklist -->
+        <div class="mg-card">
+          <div class="mg-card-head">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <h2 class="card-title" style="margin:0">فحص الجاهزية التلقائي</h2>
+              ${state.mgPreflightLoading ? `<span class="mg-badge mg-badge-tpl">جاري الفحص...</span>` : isReady ? `<span class="mg-badge mg-badge-ok">كل الأنظمة جاهزة ✓</span>` : pf ? `<span class="mg-badge mg-badge-fail">يوجد عنصر يحتاج معالجة</span>` : ""}
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-sm" id="btn-mg-preflight-retry" ${state.mgPreflightLoading ? "disabled" : ""}>أعد الفحص</button>
+              ${pf?.report_text ? `<button class="btn btn-sm btn-ghost" id="btn-mg-copy-report">نسخ تقرير الخطأ</button>` : ""}
+            </div>
+          </div>
+
+          ${checks.length ? `
+            <div class="mg-preflight-grid">
+              ${checks.map((c) => {
+                const cls = !c.ok ? "is-fail" : (c.warning ? "is-warn" : "is-ok");
+                const icon = !c.ok ? "✗" : (c.warning ? "!" : "✓");
+                return `<div class="mg-check-item ${cls}">
+                  <div class="mg-check-top">
+                    <span class="mg-check-icon">${icon}</span>
+                    <span>${esc(c.label)}</span>
+                  </div>
+                  ${c.detail ? `<div class="mg-check-meta">${esc(c.detail)}</div>` : ""}
+                  ${!c.ok ? `
+                    <div class="mg-check-meta"><strong>المشكلة:</strong> ${esc(c.problem || "")}</div>
+                    <div class="mg-check-meta"><strong>السبب:</strong> ${esc(c.reason || "")}</div>
+                    <div class="mg-check-meta"><strong>الحل:</strong> ${esc(c.action || "")}</div>
+                    ${c.needs_install ? `<button class="btn btn-sm btn-primary" id="btn-mg-install-remotion" style="margin-top:6px;align-self:flex-start" ${state.mgInstallingRemotion ? "disabled" : ""}>${state.mgInstallingRemotion ? "جاري تثبيت Remotion..." : "تثبيت Remotion الآن (مرة واحدة)"}</button>` : ""}
+                  ` : ""}
+                </div>`;
+              }).join("")}
+            </div>
+          ` : `<div class="field-hint">${state.mgPreflightLoading ? "جاري فحص اتصال الـ AI، قبول الصور، Remotion، التفريغ، النص والمشاهد..." : "اضغط «أعد الفحص» للبدء."}</div>`}
+        </div>
+
+        <!-- 2. Default SFX Mapping for DateBadge Template -->
+        <div class="mg-sfx-bar">
+          <strong style="font-size:13px">صوت قالب التاريخ (يُرسل تلقائياً للمؤثرات بنفس التوقيت):</strong>
+          <select class="input" id="mg-date-sfx-select" style="height:34px;flex:1 1 220px;max-width:340px">
+            <option value="">— بدون صوت مرتبط حالياً —</option>
+            ${state.mgSfxPickerItems.map((it) => `<option value="${esc(it.id)}" ${dateTplSfx.sfx_id === it.id ? "selected" : ""}>${esc(it.name)} (${Number(it.duration || 1).toFixed(1)}s)</option>`).join("")}
+          </select>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px">
+            <span>مستوى الصوت:</span>
+            <input type="range" id="mg-date-sfx-vol" min="5" max="45" step="1" value="${Math.round(Number(dateTplSfx.volume_pct ?? 25))}" />
+            <span class="mono tabular" id="mg-date-sfx-vol-val">${Math.round(Number(dateTplSfx.volume_pct ?? 25))}%</span>
+          </label>
+          <button class="btn btn-sm" id="btn-mg-save-tpl-sfx">حفظ الصوت</button>
+        </div>
+
+        <!-- 3. Actions Toolbar -->
+        <div class="mg-card" style="display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn-primary" id="btn-mg-analyze" ${(state.mgAnalyzing || isRendering || !isReady) ? "disabled" : ""} title="${!isReady ? "أكمل عناصر الفحص أولاً" : ""}">
+                ${state.mgAnalyzing ? "جاري فحص المشاهد..." : "فحص المشاهد (اختيار مشهد تاريخ)"}
+              </button>
+              <button class="btn" id="btn-mg-toggle-add">+ إضافة مشهد يدوياً</button>
+            </div>
+            <button class="btn btn-primary" id="btn-mg-start-render" ${(isRendering || !enabledCount || !isReady) ? "disabled" : ""}>
+              ${isRendering ? "جاري التركيب..." : `بدء التركيب (${enabledCount} مشهد)`}
+            </button>
+          </div>
+
+          ${state.mgShowAddBox ? `
+            <div class="mg-add-form">
+              <div class="mg-field">
+                <label>المشهد</label>
+                <select class="input" id="mg-add-scene" style="height:34px">
+                  ${segs.map((s) => `<option value="${s.id}">#${s.id} — ${esc((s.text || "").slice(0, 40))}</option>`).join("")}
+                </select>
+              </div>
+              <div class="mg-field">
+                <label>نص التاريخ</label>
+                <input type="text" class="input" id="mg-add-date" placeholder="مثال: 1941 أو أكتوبر 1973" />
+              </div>
+              <div class="mg-field">
+                <label>عنوان اختياري تحته</label>
+                <input type="text" class="input" id="mg-add-label" placeholder="مثال: بداية الحدث" />
+              </div>
+              <div class="mg-field">
+                <label>الكلمة المطابقة بالتفريغ</label>
+                <input type="text" class="input" id="mg-add-trigger" placeholder="1941" />
+              </div>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-sm btn-primary" id="btn-mg-confirm-add">إضافة</button>
+                <button class="btn btn-sm btn-ghost" id="btn-mg-cancel-add">إلغاء</button>
+              </div>
+            </div>
+          ` : ""}
+        </div>
+
+        <!-- 4. Live Render Progress Bar -->
+        ${job && (job.status === "running" || job.status === "done") ? `
+          <div class="mg-progress-wrap">
+            <div style="display:flex;justify-content:space-between;gap:10px;font-size:13px;margin-bottom:6px">
+              <strong>${esc(job.message || "جاري التركيب...")}</strong>
+              <span class="mono tabular">${Math.round(Number(job.progress || 0))}% (${job.completed || 0}/${job.total || 0})</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" style="width:${Math.min(100, Math.max(0, Number(job.progress || 0)))}%"></div>
+            </div>
+          </div>
+        ` : ""}
+
+        <!-- 5. Review Cards -->
+        ${items.length ? `
+          <div class="mg-items-list">
+            ${items.map((it) => {
+              const fields = it.fields || {};
+              const isApproved = it.status === "approved";
+              const isFailed = it.status === "failed";
+              const isEnabled = it.enabled !== false;
+              const xPct = Math.round(Math.max(12, Math.min(88, Number(it.x ?? 0.22) * 100)));
+              const yPct = Math.round(Math.max(12, Math.min(88, Number(it.y ?? 0.22) * 100)));
+              const previewUrl = it.preview_url || (it.preview_path ? `/api/projects/${encodeURIComponent(p.id)}/previews/mg_preview_${it.scene_id}.mp4` : "");
+              return `<div class="mg-item-card ${isApproved ? "is-approved" : ""} ${isFailed ? "is-failed" : ""} ${!isEnabled ? "is-disabled" : ""}" data-mg-id="${esc(it.id)}">
+                <div>
+                  <div class="mg-spot-stage" data-mg-stage="${esc(it.id)}">
+                    <img src="/api/projects/${encodeURIComponent(p.id)}/scene-file/${it.scene_id}" alt="مشهد #${it.scene_id}" />
+                    <div class="mg-spot-dot" data-mg-dot="${esc(it.id)}" style="left:${xPct}%;top:${yPct}%" title="اسحب لتغيير مكان ظهور التاريخ">تاريخ</div>
+                  </div>
+                  <div class="mg-spot-hint">
+                    <span>اسحب الدايرة للمكان الفاضي</span>
+                    <span class="mono tabular" data-mg-coords="${esc(it.id)}">X:${xPct}% Y:${yPct}%</span>
+                  </div>
+                  ${previewUrl ? `
+                    <div style="margin-top:10px">
+                      <div class="field-hint" style="margin-bottom:4px">معاينة النتيجة بعد التركيب:</div>
+                      <video class="mg-preview-video" src="${esc(previewUrl)}" controls preload="metadata"></video>
+                    </div>
+                  ` : ""}
+                </div>
+
+                <div class="mg-item-body">
+                  <div class="mg-item-header">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                      <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:700">
+                        <input type="checkbox" data-mg-enable="${esc(it.id)}" ${isEnabled ? "checked" : ""} />
+                        <span>مشهد #${it.scene_id}</span>
+                      </label>
+                      <span class="mg-badge mg-badge-tpl">تاريخ بأيقونة</span>
+                      ${mgMatchBadgeHtml(it.trigger_match_status)}
+                      ${isApproved ? `<span class="mg-badge mg-badge-ok">مثبّت في التصدير ✓</span>` : it.status === "ready" ? `<span class="mg-badge mg-badge-tpl">جاهز للمراجعة</span>` : it.status === "rendering" ? `<span class="mg-badge mg-badge-tpl">جاري التركيب...</span>` : isFailed ? `<span class="mg-badge mg-badge-fail">فشل التركيب</span>` : ""}
+                    </div>
+                    <button class="btn btn-sm btn-ghost" data-mg-delete="${esc(it.id)}" title="إزالة المشهد من الموشن">حذف</button>
+                  </div>
+
+                  <div class="mg-sentence-box" dir="auto">${esc(it.sentence || "")}</div>
+                  ${it.reason ? `<div class="field-hint" style="margin:0"><strong>لماذا اختير:</strong> ${esc(it.reason)}</div>` : ""}
+
+                  ${it.timing_warning ? `<div class="mg-warn-box">⚠ ${esc(it.timing_warning)}</div>` : ""}
+                  ${isFailed && it.error_message ? `<div class="mg-err-box"><strong>سبب الفشل:</strong> ${esc(it.error_message)}</div>` : ""}
+
+                  <div class="mg-fields-grid">
+                    <div class="mg-field">
+                      <label>نص التاريخ</label>
+                      <input type="text" class="input" data-mg-field="date_text" data-mg-id="${esc(it.id)}" value="${esc(fields.date_text || "")}" />
+                    </div>
+                    <div class="mg-field">
+                      <label>عنوان تحته (اختياري)</label>
+                      <input type="text" class="input" data-mg-field="label_text" data-mg-id="${esc(it.id)}" value="${esc(fields.label_text || "")}" />
+                    </div>
+                    <div class="mg-field">
+                      <label>الكلمة المطابقة</label>
+                      <input type="text" class="input" data-mg-trigger="${esc(it.id)}" value="${esc(it.word_trigger || "")}" />
+                    </div>
+                    <div class="mg-field">
+                      <label>وقت الظهور داخل المشهد (ث)</label>
+                      <input type="number" class="input mono" step="0.1" min="0" data-mg-start="${esc(it.id)}" value="${Number(it.start_offset_sec || 0).toFixed(2)}" />
+                    </div>
+                    <div class="mg-field">
+                      <label>مدة الظهور (ث — أقل شي 2.0)</label>
+                      <input type="number" class="input mono" step="0.1" min="0.5" max="6" data-mg-dur="${esc(it.id)}" value="${Number(it.duration_sec || 2.8).toFixed(2)}" />
+                    </div>
+                  </div>
+
+                  <div class="mg-item-actions">
+                    <button class="btn btn-sm" data-mg-save="${esc(it.id)}">حفظ التعديلات</button>
+                    <button class="btn btn-sm" data-mg-render-one="${esc(it.id)}" ${(isRendering || !isReady) ? "disabled" : ""}>${isFailed ? "إعادة هذا المشهد" : "تركيب / إعادة تركيب"}</button>
+                    ${(it.status === "ready" || isApproved) && it.overlay_path ? `
+                      <button class="btn btn-sm btn-primary" data-mg-approve="${esc(it.id)}" ${isApproved ? "disabled" : ""}>
+                        ${isApproved ? "تمت الموافقة والتثبيت ✓" : "موافقة وتثبيت"}
+                      </button>
+                    ` : ""}
+                  </div>
+                </div>
+              </div>`;
+            }).join("")}
+          </div>
+        ` : `<div class="mg-card" style="text-align:center;padding:28px 16px;color:var(--text-2)">
+          اضغط <strong>«فحص المشاهد»</strong> بعد نجاح فحص الجاهزية، أو اضغط <strong>«+ إضافة مشهد يدوياً»</strong> لتجربة قالب التاريخ على مشهد واحد.
+        </div>`}
+      </div>
+    `;
+
+    // Navigation
+    document.getElementById("btn-mg-back-motion").onclick = () => navigate("motion");
+    document.getElementById("btn-mg-go-sfx").onclick = () => navigate("sfx");
+
+    // Pre-flight actions
+    document.getElementById("btn-mg-preflight-retry").onclick = () => runMgPreflight(true);
+    document.getElementById("btn-mg-copy-report")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(pf?.report_text || "");
+        toast("تم نسخ تقرير الخطأ ✓", "success");
+      } catch {
+        toast("تعذر النسخ التلقائي — حدد النص يدوياً.", "warning");
+      }
+    });
+    document.getElementById("btn-mg-install-remotion")?.addEventListener("click", async () => {
+      state.mgInstallingRemotion = true;
+      renderMotionGraphics(outlet);
+      try {
+        const res = await apiJson("/api/motion-graphics/install-remotion", "POST", {});
+        toast(res.message || "تم تثبيت Remotion بنجاح ✓", "success");
+        await runMgPreflight(true);
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        state.mgInstallingRemotion = false;
+        renderMotionGraphics(outlet);
+      }
+    });
+
+    // Default Template SFX picker
+    const volSlider = document.getElementById("mg-date-sfx-vol");
+    if (volSlider) {
+      volSlider.oninput = () => {
+        const lbl = document.getElementById("mg-date-sfx-vol-val");
+        if (lbl) lbl.textContent = `${volSlider.value}%`;
+      };
+    }
+    document.getElementById("btn-mg-save-tpl-sfx").onclick = async () => {
+      const sfxId = document.getElementById("mg-date-sfx-select").value;
+      const volPct = Number(document.getElementById("mg-date-sfx-vol").value || 25);
+      try {
+        const res = await apiJson("/api/motion-graphics/template-sfx", "PUT", {
+          template: "date_badge",
+          sfx_id: sfxId,
+          volume_pct: volPct,
+        });
+        state.mgTemplateSfx = res.template_sfx || { date_badge: { sfx_id: sfxId, volume_pct: volPct } };
+        toast("تم حفظ الصوت الافتراضي لقالب التاريخ ✓", "success");
+        runMgPreflight(false);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
+
+    // Analyze scenes (single_scene_mode=true for first milestone)
+    document.getElementById("btn-mg-analyze").onclick = async () => {
+      state.mgAnalyzing = true;
+      renderMotionGraphics(outlet);
+      try {
+        const res = await apiJson(`/api/projects/${p.id}/motion-graphics/analyze`, "POST", { single_scene_mode: true });
+        state.motionGraphics = { ...(state.motionGraphics || {}), items: res.items || [] };
+        toast(`تم تحليل المشاهد واقتراح ${res.total_suggested || 0} مشهد.`, "success");
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        state.mgAnalyzing = false;
+        renderMotionGraphics(outlet);
+      }
+    };
+
+    // Add manual scene
+    document.getElementById("btn-mg-toggle-add").onclick = () => {
+      state.mgShowAddBox = !state.mgShowAddBox;
+      renderMotionGraphics(outlet);
+    };
+    document.getElementById("btn-mg-cancel-add")?.addEventListener("click", () => {
+      state.mgShowAddBox = false;
+      renderMotionGraphics(outlet);
+    });
+    document.getElementById("btn-mg-confirm-add")?.addEventListener("click", async () => {
+      const sid = Number(document.getElementById("mg-add-scene").value || 0);
+      const dateText = document.getElementById("mg-add-date").value.trim();
+      const labelText = document.getElementById("mg-add-label").value.trim();
+      const trigger = document.getElementById("mg-add-trigger").value.trim() || dateText;
+      if (!sid || !dateText) {
+        toast("اختر المشهد واكتب نص التاريخ.", "warning");
+        return;
+      }
+      try {
+        const res = await apiJson(`/api/projects/${p.id}/motion-graphics/items`, "POST", {
+          scene_id: sid,
+          date_text: dateText,
+          label_text: labelText,
+          word_trigger: trigger,
+        });
+        state.motionGraphics = res.motion_graphics;
+        state.mgShowAddBox = false;
+        toast(`تمت إضافة المشهد #${sid} ✓`, "success");
+        renderMotionGraphics(outlet);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Render all enabled unapproved items
+    document.getElementById("btn-mg-start-render").onclick = async () => {
+      try {
+        const res = await apiJson(`/api/projects/${p.id}/motion-graphics/render`, "POST", {});
+        state.mgRenderJob = { job_id: res.job_id, status: "running", progress: 2, completed: 0, total: res.total, message: "بدء التركيب..." };
+        startMgRenderPolling(res.job_id);
+        renderMotionGraphics(outlet);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    };
+
+    // Per-item controls: enable, delete, save, drag spot, render one, approve
+    outlet.querySelectorAll("[data-mg-enable]").forEach((cb) => {
+      cb.onchange = async () => {
+        const id = cb.dataset.mgEnable;
+        try {
+          const res = await apiJson(`/api/projects/${p.id}/motion-graphics/items/${encodeURIComponent(id)}`, "PATCH", {
+            enabled: Boolean(cb.checked),
+          });
+          state.motionGraphics = res.motion_graphics;
+          if (res.sfx_plan) state.sfxPlan = res.sfx_plan;
+          renderMotionGraphics(outlet);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      };
+    });
+
+    outlet.querySelectorAll("[data-mg-delete]").forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.mgDelete;
+        try {
+          const res = await apiJson(`/api/projects/${p.id}/motion-graphics/items/${encodeURIComponent(id)}`, "DELETE");
+          state.motionGraphics = res.motion_graphics;
+          if (res.sfx_plan) state.sfxPlan = res.sfx_plan;
+          toast("تمت إزالة المشهد من الموشن.", "info");
+          renderMotionGraphics(outlet);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      };
+    });
+
+    outlet.querySelectorAll("[data-mg-save]").forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.mgSave;
+        const dateInp = outlet.querySelector(`[data-mg-field="date_text"][data-mg-id="${CSS.escape(id)}"]`);
+        const labelInp = outlet.querySelector(`[data-mg-field="label_text"][data-mg-id="${CSS.escape(id)}"]`);
+        const trigInp = outlet.querySelector(`[data-mg-trigger="${CSS.escape(id)}"]`);
+        const startInp = outlet.querySelector(`[data-mg-start="${CSS.escape(id)}"]`);
+        const durInp = outlet.querySelector(`[data-mg-dur="${CSS.escape(id)}"]`);
+        try {
+          const res = await apiJson(`/api/projects/${p.id}/motion-graphics/items/${encodeURIComponent(id)}`, "PATCH", {
+            fields: {
+              date_text: dateInp?.value.trim() || "",
+              label_text: labelInp?.value.trim() || "",
+            },
+            word_trigger: trigInp?.value.trim() || "",
+            start_offset_sec: Number(startInp?.value || 0),
+            duration_sec: Number(durInp?.value || 2.8),
+          });
+          state.motionGraphics = res.motion_graphics;
+          if (res.sfx_plan) state.sfxPlan = res.sfx_plan;
+          toast("تم حفظ التعديلات ✓ — أعد تركيب المشهد للمعاينة.", "success");
+          renderMotionGraphics(outlet);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      };
+    });
+
+    outlet.querySelectorAll("[data-mg-render-one]").forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.mgRenderOne;
+        try {
+          const res = await apiJson(`/api/projects/${p.id}/motion-graphics/render`, "POST", { item_id: id });
+          state.mgRenderJob = { job_id: res.job_id, status: "running", progress: 2, completed: 0, total: 1, message: "بدء تركيب المشهد..." };
+          startMgRenderPolling(res.job_id);
+          renderMotionGraphics(outlet);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      };
+    });
+
+    outlet.querySelectorAll("[data-mg-approve]").forEach((btn) => {
+      btn.onclick = async () => {
+        const id = btn.dataset.mgApprove;
+        try {
+          const res = await apiJson(`/api/projects/${p.id}/motion-graphics/items/${encodeURIComponent(id)}/approve`, "POST", {});
+          state.motionGraphics = res.motion_graphics;
+          if (res.sfx_plan) state.sfxPlan = res.sfx_plan;
+          toast("تمت الموافقة والتثبيت ✓ سيدخل في التصدير النهائي ومؤثره في المرحلة 6.", "success");
+          renderMotionGraphics(outlet);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      };
+    });
+
+    // Draggable spot circle clamped to safe bounds (0.12..0.88)
+    outlet.querySelectorAll("[data-mg-dot]").forEach((dot) => {
+      const id = dot.dataset.mgDot;
+      const stage = outlet.querySelector(`[data-mg-stage="${CSS.escape(id)}"]`);
+      const coordsEl = outlet.querySelector(`[data-mg-coords="${CSS.escape(id)}"]`);
+      if (!stage) return;
+      dot.onpointerdown = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = stage.getBoundingClientRect();
+        let nextX = 0.22;
+        let nextY = 0.22;
+        const onMove = (mv) => {
+          nextX = Math.max(0.12, Math.min(0.88, (mv.clientX - rect.left) / Math.max(1, rect.width)));
+          nextY = Math.max(0.12, Math.min(0.88, (mv.clientY - rect.top) / Math.max(1, rect.height)));
+          dot.style.left = `${(nextX * 100).toFixed(1)}%`;
+          dot.style.top = `${(nextY * 100).toFixed(1)}%`;
+          if (coordsEl) coordsEl.textContent = `X:${Math.round(nextX * 100)}% Y:${Math.round(nextY * 100)}%`;
+        };
+        const onUp = async () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          try {
+            const res = await apiJson(`/api/projects/${p.id}/motion-graphics/items/${encodeURIComponent(id)}`, "PATCH", {
+              x: Number(nextX.toFixed(4)),
+              y: Number(nextY.toFixed(4)),
+            });
+            state.motionGraphics = res.motion_graphics;
+            if (res.sfx_plan) state.sfxPlan = res.sfx_plan;
+            markSaved();
+            renderMotionGraphics(outlet);
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      };
+    });
+  }
+
+  // ---------- Screen 6: Sound Effects (SFX) Stage ----------
   const SFX_HARD_MAX_PCT = 45;
   const SFX_PAGE_SIZE = 40;
   let _sfxRuntime = {
@@ -4075,11 +4660,11 @@
       <div class="sfx-workspace">
         <div class="section-header">
           <div>
-            <h1 class="section-title">5. استوديو المؤثرات الصوتية (<span class="tabular">${placements.length}</span> مؤثر على الخط الزمني)</h1>
+            <h1 class="section-title">6. استوديو المؤثرات الصوتية (<span class="tabular">${placements.length}</span> مؤثر على الخط الزمني)</h1>
             <p class="section-subtitle">عايِن الفيديو مع صوت الراوي والمؤثرات قبل الرندر، وعدّل يدوياً على التايم لاين أو وزّع المؤثرات بالذكاء الاصطناعي بأمان دون تغطية صوت المتكلم.</p>
           </div>
           <div style="display:flex;gap:10px;flex-wrap:wrap">
-            <button class="btn" id="btn-sfx-back-motion">→ تعديل الحركات</button>
+            <button class="btn" id="btn-sfx-back-motion">→ الموشن</button>
             <button class="btn btn-primary btn-lg" id="btn-sfx-go-export">المتابعة إلى الرندر والتصدير ←</button>
           </div>
         </div>
@@ -4193,8 +4778,9 @@
                   const leftPct = (Number(pl.time_sec || 0) / totalDur) * 100;
                   const widthPct = Math.max(3, (dur / totalDur) * 100);
                   const isSel = pl.id === state.sfxSelectedPlacementId;
-                  return `<div class="sfx-placed-block ${isSel ? "selected" : ""}" data-pl-id="${esc(pl.id)}" style="left:${leftPct.toFixed(3)}%;width:${widthPct.toFixed(3)}%" title="${esc(pl.sfx_name)} (${Number(pl.time_sec).toFixed(2)}s)">
-                    <span>🔊 ${esc(pl.sfx_name)}</span>
+                  const isMotionLocked = pl.source === "motion_graphics" || Boolean(pl.locked);
+                  return `<div class="sfx-placed-block ${isSel ? "selected" : ""} ${isMotionLocked ? "is-motion-locked" : ""}" data-pl-id="${esc(pl.id)}" style="left:${leftPct.toFixed(3)}%;width:${widthPct.toFixed(3)}%" title="${esc(pl.sfx_name)} (${Number(pl.time_sec).toFixed(2)}s)${isMotionLocked ? " — من الموشن (محمي)" : ""}">
+                    <span>${isMotionLocked ? "🔒" : "🔊"} ${esc(pl.sfx_name)}</span>
                     <span class="mono" style="font-size:10px">${Math.round(pl.volume_pct)}%</span>
                   </div>`;
                 }).join("")}
@@ -4206,6 +4792,7 @@
             <div class="sfx-selected-inspector">
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                 <strong>المؤثر المحدد: ${esc(selectedPl.sfx_name)}</strong>
+                ${selectedPl.source === "motion_graphics" ? `<span class="sfx-motion-tag">🔒 من الموشن</span>` : ""}
                 <span class="mono">${Number(selectedPl.time_sec).toFixed(2)}s</span>
                 ${selectedPl.reason ? `<span class="field-hint">(${esc(selectedPl.reason)})</span>` : ""}
               </div>
@@ -4217,7 +4804,9 @@
                   <input type="range" id="sfx-clip-vol-slider" min="1" max="${Math.round(maxCapPct)}" step="1" value="${Math.round(Math.min(maxCapPct, Number(selectedPl.volume_pct ?? 25)))}" />
                   <span class="mono tabular" id="sfx-clip-vol-val">${Math.round(Math.min(maxCapPct, Number(selectedPl.volume_pct ?? 25)))}%</span>
                 </label>
-                <button class="btn btn-sm btn-danger" id="btn-sfx-remove-selected">حذف المؤثر</button>
+                ${selectedPl.source === "motion_graphics"
+                  ? `<span class="field-hint" style="margin:0">محمي — لإزالته احذفه من مرحلة الموشن</span>`
+                  : `<button class="btn btn-sm btn-danger" id="btn-sfx-remove-selected">حذف المؤثر</button>`}
               </div>
             </div>
           ` : `<div class="field-hint">انقر على أي مؤثر في المسار الثالث لتعديل مستواه أو إزاحته بالمللي ثانية أو حذفه، أو أضف مؤثراً جديداً من المكتبة أدناه.</div>`}
@@ -4349,7 +4938,7 @@
     `;
 
     // Bind Navigation
-    document.getElementById("btn-sfx-back-motion").onclick = () => navigate("motion");
+    document.getElementById("btn-sfx-back-motion").onclick = () => navigate("motion_graphics");
     document.getElementById("btn-sfx-go-export").onclick = async () => {
       stopSfxPreview();
       await saveSfxPlanNow();
@@ -4444,9 +5033,11 @@
     if (clearAllBtn) {
       clearAllBtn.onclick = async () => {
         stopSfxPreview();
-        plan.placements = [];
+        const keptMotion = (plan.placements || []).filter((x) => x.source === "motion_graphics");
+        plan.placements = keptMotion;
         state.sfxSelectedPlacementId = null;
         await saveSfxPlanNow();
+        if (keptMotion.length) toast(`تم مسح المؤثرات مع الإبقاء على ${keptMotion.length} مؤثر من الموشن 🔒`, "info");
         renderSfx(outlet);
       };
     }
@@ -4503,12 +5094,19 @@
       };
       clipVolSlider.onchange = saveSfxPlanNow;
 
-      document.getElementById("btn-sfx-remove-selected").onclick = async () => {
-        plan.placements = placements.filter((x) => x.id !== selectedPl.id);
-        state.sfxSelectedPlacementId = null;
-        await saveSfxPlanNow();
-        renderSfx(outlet);
-      };
+      const rmBtn = document.getElementById("btn-sfx-remove-selected");
+      if (rmBtn) {
+        rmBtn.onclick = async () => {
+          if (selectedPl.source === "motion_graphics") {
+            toast("هذا المؤثر مرتبط بالموشن — احذفه من مرحلة الموشن.", "warning");
+            return;
+          }
+          plan.placements = placements.filter((x) => x.id !== selectedPl.id);
+          state.sfxSelectedPlacementId = null;
+          await saveSfxPlanNow();
+          renderSfx(outlet);
+        };
+      }
     }
 
     // Batch SFX Upload (chunks 25 files per request to handle 1,000-2,000 files reliably)
@@ -4782,7 +5380,8 @@
         state.sfxAiWarnings = res.ignored_warnings || [];
         state.sfxSelectedPlacementId = plan.placements[0]?.id || null;
         await saveSfxPlanNow();
-        toast(`تم توزيع ${plan.placements.length} مؤثر بالذكاء الاصطناعي ✓`, "success");
+        const keptCnt = Number(res.preserved_motion_sfx || 0);
+        toast(keptCnt > 0 ? `تم توزيع ${plan.placements.length} مؤثر (مع حماية ${keptCnt} من الموشن ✓)` : `تم توزيع ${plan.placements.length} مؤثر بالذكاء الاصطناعي ✓`, "success");
       } catch (err) {
         toast(err.message, "error");
       } finally {
@@ -4881,7 +5480,7 @@
     outlet.innerHTML = `
       <div class="section-header">
         <div>
-          <h1 class="section-title">6. التصدير والتقرير النهائي</h1>
+          <h1 class="section-title">7. التصدير والتقرير النهائي</h1>
           <p class="section-subtitle">ترميز موحد H.264 بدون إعادة ترميز عند الدمج، مع ذاكرة مؤقتة ذكية ومزج صوتي محمي.</p>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -4987,7 +5586,7 @@
     outlet.innerHTML = `
       <div class="section-header">
         <div>
-          <h1 class="section-title">6. مراجعة وتعديل سريع بعد التصدير</h1>
+          <h1 class="section-title">8. مراجعة وتعديل سريع بعد التصدير</h1>
           <p class="section-subtitle">عدّل وقت أي مشهد أو بدّل ملفه أو حركته ثم اضغط «تحديث الفيديو» لإعادة تصيير المشاهد المعدّلة فقط.</p>
         </div>
         <button class="btn btn-primary btn-lg" id="btn-review-rebuild">تحديث الفيديو</button>
@@ -5957,6 +6556,7 @@
     else if (state.view === "cuts") renderCuts(outlet);
     else if (state.view === "scenes") renderScenes(outlet);
     else if (state.view === "motion") renderMotion(outlet);
+    else if (state.view === "motion_graphics") renderMotionGraphics(outlet);
     else if (state.view === "sfx") renderSfx(outlet);
     else if (state.view === "export") renderExport(outlet);
     else if (state.view === "review") renderReview(outlet);

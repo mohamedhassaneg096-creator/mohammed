@@ -33,6 +33,11 @@ import {
 } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { SfxStage } from './components/SfxStage';
+import {
+  MotionGraphicItem,
+  MotionGraphicsStage,
+  MotionGraphicsTemplateSfx,
+} from './components/MotionGraphicsStage';
 import { testAiConnectionWithFallback, translateWholeScriptAi } from './utils/aiClient';
 import { decodeAudioFileToBuffer, encodeAudioBufferSliceToWav } from './utils/audioSlice';
 import { loadWorkspaceIDB, saveWorkspaceIDB } from './utils/idbStorage';
@@ -84,7 +89,7 @@ function parseNumberedScriptLines(raw: string): Array<{ id: number; text: string
   return out;
 }
 
-type Stage = 'inputs' | 'cuts' | 'scenes' | 'motion' | 'sfx' | 'export';
+type Stage = 'inputs' | 'cuts' | 'scenes' | 'motion' | 'motion_graphics' | 'sfx' | 'export';
 type MotionType = 'zoom_in' | 'zoom_out' | 'left' | 'right' | 'snap_zoom' | 'snap_chain';
 type MotionTimingMode = 'continuous' | 'hold_last_10';
 type ThemePreset = 'blue_night' | 'calm_forest' | 'daylight';
@@ -351,6 +356,10 @@ export default function App() {
   // Stage 2 per-scene render status & Stage 5 SFX plan & Stage 4 bilingual captions
   const [renderedScenes, setRenderedScenes] = useState<Record<number, boolean>>({});
   const [sfxPlan, setSfxPlan] = useState<SfxPlan>(() => defaultSfxPlan());
+  const [motionGraphicsItems, setMotionGraphicsItems] = useState<MotionGraphicItem[]>([]);
+  const [motionGraphicsTemplateSfx, setMotionGraphicsTemplateSfx] = useState<MotionGraphicsTemplateSfx>({
+    date_badge: { sfxId: '', volumePct: 25 },
+  });
   const [sceneTranslations, setSceneTranslations] = useState<Record<number, SceneTranslationEntry>>(
     () => INITIAL_SCENE_TRANSLATIONS
   );
@@ -410,6 +419,8 @@ export default function App() {
       customTransitions?: CustomTransitionItem[];
       renderedScenes?: Record<number, boolean>;
       sfxPlan?: SfxPlan;
+      motionGraphicsItems?: MotionGraphicItem[];
+      motionGraphicsTemplateSfx?: MotionGraphicsTemplateSfx;
       sceneTranslations?: Record<number, SceneTranslationEntry>;
       translatedRawText?: string;
       scenesDirPath?: string;
@@ -435,6 +446,8 @@ export default function App() {
         }
         if (saved.renderedScenes) setRenderedScenes(saved.renderedScenes);
         if (saved.sfxPlan) setSfxPlan(clampSfxPlan(saved.sfxPlan));
+        if (Array.isArray(saved.motionGraphicsItems)) setMotionGraphicsItems(saved.motionGraphicsItems);
+        if (saved.motionGraphicsTemplateSfx) setMotionGraphicsTemplateSfx(saved.motionGraphicsTemplateSfx);
         if (saved.sceneTranslations) setSceneTranslations(saved.sceneTranslations);
         if (typeof saved.translatedRawText === 'string') setTranslatedRawText(saved.translatedRawText);
         if (typeof saved.scenesDirPath === 'string' && saved.scenesDirPath) setScenesDirPath(saved.scenesDirPath);
@@ -466,13 +479,15 @@ export default function App() {
         customTransitions,
         renderedScenes,
         sfxPlan,
+        motionGraphicsItems,
+        motionGraphicsTemplateSfx,
         sceneTranslations,
         translatedRawText,
         scenesDirPath,
       }).then(() => setSavedLabel('تم الحفظ محلياً ✓'));
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [theme, projectName, rawText, segments, assignments, resourceMode, motionDuration, globalStrength, snapZoomPct, snapChainPct, motionTimingMode, customTransitions, renderedScenes, sfxPlan, sceneTranslations, translatedRawText, scenesDirPath]);
+  }, [theme, projectName, rawText, segments, assignments, resourceMode, motionDuration, globalStrength, snapZoomPct, snapChainPct, motionTimingMode, customTransitions, renderedScenes, sfxPlan, motionGraphicsItems, motionGraphicsTemplateSfx, sceneTranslations, translatedRawText, scenesDirPath]);
 
   // Smoothly center the selected scene in the bottom timeline strip & sync shared AI config when entering Motion Studio
   useEffect(() => {
@@ -1318,8 +1333,9 @@ export default function App() {
     { id: 'cuts', num: 2, label: 'التفريغ وقص الصوت' },
     { id: 'scenes', num: 3, label: 'المشاهد' },
     { id: 'motion', num: 4, label: 'الحركات' },
-    { id: 'sfx', num: 5, label: 'المؤثرات الصوتية' },
-    { id: 'export', num: 6, label: 'التصدير' },
+    { id: 'motion_graphics', num: 5, label: 'الموشن' },
+    { id: 'sfx', num: 6, label: 'المؤثرات الصوتية' },
+    { id: 'export', num: 7, label: 'التصدير' },
   ];
 
   const slicedCount = Object.keys(slicedClips).length;
@@ -3167,7 +3183,24 @@ export default function App() {
           );
         })()}
 
-        {/* Stage 5: Sound Effects (المؤثرات الصوتية) */}
+        {/* Stage 5: Motion Graphics (الموشن — قالب التاريخ) */}
+        {!inProjectsHome && stage === 'motion_graphics' && (
+          <MotionGraphicsStage
+            projectName={projectName}
+            rawText={rawText}
+            segments={segments}
+            items={motionGraphicsItems}
+            setItems={setMotionGraphicsItems}
+            templateSfx={motionGraphicsTemplateSfx}
+            setTemplateSfx={setMotionGraphicsTemplateSfx}
+            sfxPlan={sfxPlan}
+            setSfxPlan={setSfxPlan}
+            onBackMotion={() => setStage('motion')}
+            onProceedSfx={() => setStage('sfx')}
+          />
+        )}
+
+        {/* Stage 6: Sound Effects (المؤثرات الصوتية) */}
         {!inProjectsHome && stage === 'sfx' && (
           <SfxStage
             segments={segments}
@@ -3182,17 +3215,17 @@ export default function App() {
             audioBuffer={audioBuffer}
             sfxPlan={sfxPlan}
             setSfxPlan={setSfxPlan}
-            onBackMotion={() => setStage('motion')}
+            onBackMotion={() => setStage('motion_graphics')}
             onProceedExport={() => setStage('export')}
           />
         )}
 
-        {/* Stage 6: Two-Stage Export Report & Independent Per-Scene Render */}
+        {/* Stage 7: Two-Stage Export Report & Independent Per-Scene Render */}
         {!inProjectsHome && stage === 'export' && (
           <div className="space-y-5">
             <div className="flex items-center justify-between gap-4 flex-wrap">
               <div>
-                <h1 className="text-xl sm:text-2xl font-bold">6. التصدير على مرحلتين والتقرير النهائي</h1>
+                <h1 className="text-xl sm:text-2xl font-bold">7. التصدير على مرحلتين والتقرير النهائي</h1>
                 <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
                   المرحلة 1 (قص الصوت) مستقلة تماماً عن المرحلة 2 (تجهيز كل مشهد على حدة) مع دمج {sfxPlan.placements.length} مؤثر صوتي بأمان.
                 </p>

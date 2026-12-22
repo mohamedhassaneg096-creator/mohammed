@@ -39,6 +39,9 @@ DEFAULT_GLOBAL_SETTINGS: Dict[str, Any] = {
         "auto_discovered": False,
         "last_scan_at": "",
     },
+    "motion_graphics_sfx": {
+        "date_badge": {"sfx_id": "", "volume_pct": 25.0},
+    },
 }
 
 _TOKEN_PATTERNS = [
@@ -74,11 +77,21 @@ def load_global_settings(settings_file: Optional[Path] = None) -> Dict[str, Any]
         merged_ai["api_key"] = ""
     merged_tools = dict(DEFAULT_GLOBAL_SETTINGS["tools"])
     merged_tools.update(raw.get("tools") or {})
+    merged_mg_sfx = {"date_badge": dict(DEFAULT_GLOBAL_SETTINGS["motion_graphics_sfx"]["date_badge"])}
+    raw_mg = raw.get("motion_graphics_sfx")
+    if isinstance(raw_mg, dict):
+        for tpl, val in raw_mg.items():
+            if isinstance(val, dict):
+                merged_mg_sfx[str(tpl)] = {
+                    "sfx_id": str(val.get("sfx_id") or "").strip(),
+                    "volume_pct": round(max(1.0, min(45.0, float(val.get("volume_pct", 25.0)))), 1),
+                }
     return {
         "update_source": merged_source,
         "defaults": merged_defaults,
         "ai_sfx": merged_ai,
         "tools": merged_tools,
+        "motion_graphics_sfx": merged_mg_sfx,
     }
 
 
@@ -127,6 +140,15 @@ def save_global_settings(updates: Dict[str, Any], settings_file: Optional[Path] 
             else:
                 t[k] = str(v or "").strip()
         current["tools"] = t
+    if "motion_graphics_sfx" in updates and isinstance(updates["motion_graphics_sfx"], dict):
+        mg = dict(current.get("motion_graphics_sfx") or {})
+        for tpl, val in updates["motion_graphics_sfx"].items():
+            if isinstance(val, dict):
+                mg[str(tpl)] = {
+                    "sfx_id": str(val.get("sfx_id") or "").strip(),
+                    "volume_pct": round(max(1.0, min(45.0, float(val.get("volume_pct", 25.0)))), 1),
+                }
+        current["motion_graphics_sfx"] = mg
     _atomic_write_json(path, current)
     return current
 
@@ -156,6 +178,7 @@ def get_public_global_settings(settings_file: Optional[Path] = None) -> Dict[str
         "defaults": data["defaults"],
         "ai_sfx": ai,
         "tools": data["tools"],
+        "motion_graphics_sfx": data.get("motion_graphics_sfx", {}),
     }
 
 

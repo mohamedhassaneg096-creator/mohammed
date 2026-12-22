@@ -18,6 +18,9 @@ export interface SfxPlacement {
   volumePct: number;
   afterWord?: string;
   reason?: string;
+  source?: 'manual' | 'ai' | 'motion_graphics';
+  motionItemId?: string;
+  locked?: boolean;
 }
 
 export interface SfxPlan {

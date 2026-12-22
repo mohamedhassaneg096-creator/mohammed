@@ -19,6 +19,19 @@ from fastapi.staticfiles import StaticFiles
 
 from .matching import match_segments_to_transcript, parse_numbered_segments, update_cut_start_time
 from .motion import render_image_motion_clip
+from .motion_graphics import (
+    DEFAULT_DURATION_SECONDS as MG_DEFAULT_DURATION,
+    analyze_scenes_for_date_badge,
+    enforce_timing_window,
+    find_trigger_timestamp,
+    install_remotion_once,
+    load_motion_graphics,
+    merge_ai_sfx_preserving_motion,
+    render_item_overlay_and_preview,
+    run_preflight_check,
+    save_motion_graphics,
+    sync_motion_graphic_sfx,
+)
 from .project import (
     BASE_DIR,
     LOG_FILE,
@@ -307,12 +320,14 @@ def api_get_project(project_id: str) -> Dict[str, Any]:
     has_output = (pdir / "output" / "final.mp4").exists()
     sfx_plan = load_sfx_plan(project_id)
     scene_translations = load_scene_translations(project_id)
+    motion_graphics = load_motion_graphics(project_id)
     return {
         "ok": True,
         "project": meta,
         "cuts": cuts,
         "timeline": timeline,
         "motions": motions,
+        "motion_graphics": motion_graphics,
         "sfx_plan": sfx_plan,
         "scene_translations": scene_translations,
         "transcript": transcript,
@@ -1973,13 +1988,410 @@ async def api_project_sfx_ai_suggest(project_id: str, payload: Optional[Dict[str
             provider=cfg["provider"],
             base_url=cfg["base_url"],
         )
+        merged_placements = merge_ai_sfx_preserving_motion(
+            curr_plan.get("placements") or [],
+            result.get("placements", []),
+        )
         return {
             "ok": True,
-            "placements": result.get("placements", []),
+            "placements": merged_placements,
             "ignored_warnings": result.get("ignored_warnings", []),
+            "preserved_motion_sfx": sum(1 for p in merged_placements if p.get("source") == "motion_graphics"),
         }
     except (ValueError, ConnectionError, RuntimeError) as exc:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+
+# ---------- Stage 5: Motion Graphics (Remotion Date Badge + Pre-flight + SFX Sync) ----------
+
+_MG_RENDER_JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+def _build_mg_timeline(meta: Dict[str, Any], cuts: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not cuts or not (meta.get("scenes_scan") or {}).get("scenes"):
+        return None
+    try:
+        return build_timeline(
+            cuts,
+            (meta["scenes_scan"] or {}).get("scenes") or {},
+            fps=int(meta["settings"].get("fps", 30)),
+            overrides=meta.get("overrides") or {},
+        )
+    except Exception:
+        return None
+
+
+@app.get("/api/projects/{project_id}/motion-graphics")
+def api_get_motion_graphics(project_id: str) -> Dict[str, Any]:
+    try:
+        load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+    mg = load_motion_graphics(project_id)
+    gs = get_public_global_settings()
+    return {
+        "ok": True,
+        "motion_graphics": mg,
+        "template_sfx": gs.get("motion_graphics_sfx") or {},
+    }
+
+
+@app.put("/api/motion-graphics/template-sfx")
+async def api_save_mg_template_sfx(payload: Dict[str, Any]) -> Dict[str, Any]:
+    tpl = str(payload.get("template") or "date_badge").strip()
+    sfx_id = str(payload.get("sfx_id") or "").strip()
+    vol = max(1.0, min(45.0, float(payload.get("volume_pct", 25.0))))
+    saved = save_global_settings({"motion_graphics_sfx": {tpl: {"sfx_id": sfx_id, "volume_pct": vol}}})
+    return {"ok": True, "template_sfx": saved.get("motion_graphics_sfx") or {}}
+
+
+@app.post("/api/projects/{project_id}/motion-graphics/preflight")
+async def api_mg_preflight(project_id: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
+    try:
+        meta = load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+    cuts = load_cuts(project_id)
+    transcript = load_transcript(project_id)
+    ai_cfg = _resolve_ai_cfg(payload)
+    run_remote = bool(payload.get("run_remote_probes", True))
+    res = run_preflight_check(
+        project_id=project_id,
+        meta=meta,
+        cuts=cuts,
+        transcript=transcript,
+        ai_cfg=ai_cfg,
+        run_remote_probes=run_remote,
+    )
+    return res
+
+
+@app.post("/api/motion-graphics/install-remotion")
+def api_mg_install_remotion() -> Dict[str, Any]:
+    res = install_remotion_once()
+    if not res.get("ok"):
+        return JSONResponse(status_code=400, content=res)
+    return res
+
+
+@app.post("/api/projects/{project_id}/motion-graphics/analyze")
+async def api_mg_analyze(project_id: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
+    try:
+        meta = load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+    cuts = load_cuts(project_id)
+    if not cuts or not (cuts.get("segments") or []):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "لا توجد مقاطع مطابقة في المشروع. أكمل التفريغ والمطابقة أولاً."})
+    transcript = load_transcript(project_id)
+    ai_cfg = _resolve_ai_cfg(payload)
+    timeline = _build_mg_timeline(meta, cuts)
+    single_mode = bool(payload.get("single_scene_mode", True))
+    try:
+        res = analyze_scenes_for_date_badge(
+            project_id=project_id,
+            meta=meta,
+            cuts=cuts,
+            transcript=transcript,
+            ai_cfg=ai_cfg,
+            timeline=timeline,
+            single_scene_mode=single_mode,
+        )
+        return res
+    except (ValueError, ConnectionError, RuntimeError) as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+    except Exception as exc:
+        logger.exception("Motion graphics analyze failed: %s", exc)
+        return JSONResponse(status_code=500, content={"ok": False, "error": f"تعذر تحليل المشاهد بالـ AI: {exc}"})
+
+
+@app.post("/api/projects/{project_id}/motion-graphics/items")
+async def api_mg_add_manual_item(project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        meta = load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+    cuts = load_cuts(project_id) or {}
+    segments = cuts.get("segments") or []
+    sid = int(payload.get("scene_id") or 0)
+    seg = next((s for s in segments if int(s["id"]) == sid), None)
+    if not seg:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "رقم المشهد غير موجود في المشروع."})
+
+    transcript = load_transcript(project_id)
+    date_text = str(payload.get("date_text") or "").strip() or "1941"
+    label_text = str(payload.get("label_text") or "").strip()
+    trigger = str(payload.get("word_trigger") or date_text).strip()
+    s_start = float(seg.get("start") or 0.0)
+    s_end = float(seg.get("end") or (s_start + 3.0))
+    s_dur = max(0.2, s_end - s_start)
+
+    match_info = find_trigger_timestamp(trigger, date_text, transcript, s_start, s_end)
+    raw_off = max(0.0, float(match_info["word_abs_sec"]) - s_start) if (match_info["found"] and match_info["word_abs_sec"] is not None) else 0.0
+    motions = load_motions(project_id)
+    assignments = motions.get("assignments") or {}
+    tr_dur = float(motions.get("transition_duration") or 0.4)
+    has_prev_tr = bool((assignments.get(str(sid - 1)) or {}).get("transition_after", "cut") not in ("", "cut", "none"))
+    has_next_tr = bool((assignments.get(str(sid)) or {}).get("transition_after", "cut") not in ("", "cut", "none"))
+    win = enforce_timing_window(raw_off, s_dur, MG_DEFAULT_DURATION, has_prev_tr, has_next_tr, tr_dur)
+
+    mg = load_motion_graphics(project_id)
+    items = [it for it in (mg.get("items") or []) if int(it.get("scene_id") or 0) != sid]
+    item = {
+        "id": f"mg_{sid}_{uuid.uuid4().hex[:6]}",
+        "scene_id": sid,
+        "sentence": str(seg.get("text") or ""),
+        "template": "date_badge",
+        "enabled": True,
+        "fields": {"date_text": date_text, "label_text": label_text, "accent_color": "#6C9BFF"},
+        "word_trigger": trigger,
+        "matched_word_text": match_info.get("matched_text", ""),
+        "trigger_match_status": match_info["match_status"],
+        "word_abs_sec": match_info["word_abs_sec"],
+        "start_offset_sec": win["start_offset_sec"],
+        "duration_sec": win["duration_sec"],
+        "scene_start_sec": round(s_start, 3),
+        "scene_duration": round(s_dur, 3),
+        "timing_adjusted": bool(win["timing_adjusted"]),
+        "timing_warning": " | ".join(w for w in (match_info.get("warning"), win.get("timing_warning")) if w),
+        "x": 0.22,
+        "y": 0.22,
+        "reason": "أضيف يدوياً بواسطة المستخدم.",
+        "status": "suggested",
+        "error_message": "",
+        "overlay_path": "",
+        "preview_path": "",
+        "comp_cache_path": "",
+    }
+    items.append(item)
+    items.sort(key=lambda z: int(z.get("scene_id") or 0))
+    mg["items"] = items
+    saved = save_motion_graphics(project_id, mg)
+    return {"ok": True, "item": item, "motion_graphics": saved}
+
+
+@app.patch("/api/projects/{project_id}/motion-graphics/items/{item_id}")
+async def api_mg_update_item(project_id: str, item_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        meta = load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+    mg = load_motion_graphics(project_id)
+    target = next((it for it in (mg.get("items") or []) if it.get("id") == item_id), None)
+    if not target:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "عنصر الموشن غير موجود."})
+
+    if "enabled" in payload:
+        target["enabled"] = bool(payload["enabled"])
+    if "x" in payload:
+        target["x"] = round(max(0.12, min(0.88, float(payload["x"]))), 4)
+    if "y" in payload:
+        target["y"] = round(max(0.12, min(0.88, float(payload["y"]))), 4)
+    if "fields" in payload and isinstance(payload["fields"], dict):
+        f = dict(target.get("fields") or {})
+        f.update(payload["fields"])
+        target["fields"] = f
+    if "word_trigger" in payload:
+        target["word_trigger"] = str(payload["word_trigger"] or "").strip()
+
+    recalc_timing = False
+    if "start_offset_sec" in payload:
+        req_off = max(0.0, float(payload["start_offset_sec"]))
+        target["trigger_match_status"] = "manual"
+        recalc_timing = True
+    else:
+        req_off = float(target.get("start_offset_sec") or 0.0)
+    if "duration_sec" in payload:
+        req_dur = max(0.5, min(6.0, float(payload["duration_sec"])))
+        recalc_timing = True
+    else:
+        req_dur = float(target.get("duration_sec") or MG_DEFAULT_DURATION)
+
+    if recalc_timing:
+        sid = int(target["scene_id"])
+        motions = load_motions(project_id)
+        assignments = motions.get("assignments") or {}
+        tr_dur = float(motions.get("transition_duration") or 0.4)
+        has_prev_tr = bool((assignments.get(str(sid - 1)) or {}).get("transition_after", "cut") not in ("", "cut", "none"))
+        has_next_tr = bool((assignments.get(str(sid)) or {}).get("transition_after", "cut") not in ("", "cut", "none"))
+        win = enforce_timing_window(req_off, float(target.get("scene_duration") or 3.0), req_dur, has_prev_tr, has_next_tr, tr_dur)
+        target["start_offset_sec"] = win["start_offset_sec"]
+        target["duration_sec"] = win["duration_sec"]
+        target["timing_adjusted"] = bool(win["timing_adjusted"])
+        target["timing_warning"] = win["timing_warning"]
+
+    # Editing geometry/text/timing resets approval so user re-renders cleanly
+    if any(k in payload for k in ("x", "y", "fields", "start_offset_sec", "duration_sec")):
+        if target.get("status") in ("ready", "approved"):
+            target["status"] = "suggested"
+
+    saved = save_motion_graphics(project_id, mg)
+    # Keep SFX synced if item was disabled/unapproved
+    sfx_plan = sync_motion_graphic_sfx(
+        project_id,
+        target,
+        scene_start_sec=float(target.get("scene_start_sec") or 0.0),
+        audio_duration=float(meta.get("audio_duration") or 0.0),
+    )
+    return {"ok": True, "item": target, "motion_graphics": saved, "sfx_plan": sfx_plan}
+
+
+@app.delete("/api/projects/{project_id}/motion-graphics/items/{item_id}")
+def api_mg_delete_item(project_id: str, item_id: str) -> Dict[str, Any]:
+    try:
+        meta = load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+    mg = load_motion_graphics(project_id)
+    removed = next((it for it in (mg.get("items") or []) if it.get("id") == item_id), None)
+    mg["items"] = [it for it in (mg.get("items") or []) if it.get("id") != item_id]
+    saved = save_motion_graphics(project_id, mg)
+    sfx_plan = load_sfx_plan(project_id)
+    if removed:
+        removed["enabled"] = False
+        removed["status"] = "suggested"
+        sfx_plan = sync_motion_graphic_sfx(
+            project_id,
+            removed,
+            scene_start_sec=float(removed.get("scene_start_sec") or 0.0),
+            audio_duration=float(meta.get("audio_duration") or 0.0),
+        )
+    return {"ok": True, "motion_graphics": saved, "sfx_plan": sfx_plan}
+
+
+@app.post("/api/projects/{project_id}/motion-graphics/items/{item_id}/approve")
+def api_mg_approve_item(project_id: str, item_id: str) -> Dict[str, Any]:
+    try:
+        meta = load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+    mg = load_motion_graphics(project_id)
+    target = next((it for it in (mg.get("items") or []) if it.get("id") == item_id), None)
+    if not target:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "عنصر الموشن غير موجود."})
+    if not target.get("overlay_path") or not Path(str(target["overlay_path"])).exists():
+        return JSONResponse(status_code=400, content={"ok": False, "error": "ركّب المشهد أولاً قبل الموافقة والتثبيت."})
+    target["status"] = "approved"
+    target["enabled"] = True
+    saved = save_motion_graphics(project_id, mg)
+    sfx_plan = sync_motion_graphic_sfx(
+        project_id,
+        target,
+        scene_start_sec=float(target.get("scene_start_sec") or 0.0),
+        audio_duration=float(meta.get("audio_duration") or 0.0),
+    )
+    return {"ok": True, "item": target, "motion_graphics": saved, "sfx_plan": sfx_plan}
+
+
+@app.post("/api/projects/{project_id}/motion-graphics/render")
+async def api_mg_start_render(project_id: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    payload = payload or {}
+    try:
+        meta = load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="المشروع غير موجود.")
+    cuts = load_cuts(project_id) or {}
+    timeline = _build_mg_timeline(meta, cuts)
+    if not timeline:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "تعذر بناء الخط الزمني — تأكد من ربط المشاهد والتفريغ."})
+
+    only_item_id = str(payload.get("item_id") or "").strip()
+    mg = load_motion_graphics(project_id)
+    targets = [
+        it for it in (mg.get("items") or [])
+        if (it.get("id") == only_item_id if only_item_id else (it.get("enabled", True) and it.get("status") != "approved"))
+    ]
+    if not targets:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "لا توجد مشاهد محددة تحتاج للتركيب."})
+
+    job_id = f"mgjob_{uuid.uuid4().hex[:8]}"
+    _MG_RENDER_JOBS[job_id] = {
+        "job_id": job_id,
+        "project_id": project_id,
+        "status": "running",
+        "progress": 0,
+        "current_scene_id": None,
+        "message": "بدء تجهيز المشاهد المختارة...",
+        "completed": 0,
+        "total": len(targets),
+        "errors": {},
+    }
+
+    def _run() -> None:
+        from .render import render_single_clip
+        job = _MG_RENDER_JOBS[job_id]
+        pdir = get_project_dir(project_id)
+        cache_dir = pdir / "cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        motions = load_motions(project_id)
+        assignments = motions.get("assignments") or {}
+        global_strength = float(motions.get("global_strength", meta["settings"].get("default_motion_strength", 7)))
+        tl_by_id = {int(z["segment_id"]): z for z in timeline["items"]}
+        audio_path = Path(meta["audio_path"]) if meta.get("audio_path") else None
+
+        for idx, target in enumerate(targets):
+            sid = int(target["scene_id"])
+            job["current_scene_id"] = sid
+            target["status"] = "rendering"
+            target["error_message"] = ""
+            save_motion_graphics(project_id, mg)
+            try:
+                tl_item = tl_by_id.get(sid)
+                if not tl_item:
+                    raise RuntimeError(f"المشهد #{sid} غير موجود في الخط الزمني.")
+                motion = assignments.get(str(sid)) if tl_item["scene_type"] == "image" else None
+                base_clip = render_single_clip(tl_item, cache_dir, meta["settings"], motion, global_strength, ffmpeg_threads=2)
+
+                def _cb(pct: int, msg: str) -> None:
+                    overall = ((idx + (max(0, min(100, pct)) / 100.0)) / max(1, len(targets))) * 100.0
+                    job["progress"] = round(overall, 1)
+                    job["message"] = msg
+
+                out = render_item_overlay_and_preview(
+                    project_id=project_id,
+                    item=target,
+                    base_clip_path=Path(base_clip["clip_path"]),
+                    audio_path=audio_path,
+                    settings=meta["settings"],
+                    progress_cb=_cb,
+                )
+                target.update(out)
+                target["status"] = "ready"
+                target["error_message"] = ""
+            except Exception as exc:
+                logger.exception("Motion graphic render failed for scene %s: %s", sid, exc)
+                target["status"] = "failed"
+                target["error_message"] = str(exc)
+                job["errors"][str(sid)] = str(exc)
+            save_motion_graphics(project_id, mg)
+            job["completed"] = idx + 1
+            job["progress"] = round(((idx + 1) / max(1, len(targets))) * 100.0, 1)
+
+        job["status"] = "done"
+        job["message"] = "اكتمل تركيب المشاهد المختارة!" if not job["errors"] else f"اكتمل مع فشل {len(job['errors'])} مشهد — يمكنك إعادته لوحده."
+
+    threading.Thread(target=_run, daemon=True).start()
+    return {"ok": True, "job_id": job_id, "total": len(targets)}
+
+
+@app.get("/api/motion-graphics/jobs/{job_id}")
+def api_mg_job_status(job_id: str) -> Dict[str, Any]:
+    job = _MG_RENDER_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="العملية غير موجودة.")
+    return {"ok": True, "job": job, "motion_graphics": load_motion_graphics(job["project_id"])}
+
+
+@app.get("/api/projects/{project_id}/previews/{filename}")
+def api_serve_project_preview(project_id: str, filename: str):
+    pdir = get_project_dir(project_id)
+    safe_name = Path(filename).name
+    fpath = pdir / "previews" / safe_name
+    if not fpath.exists():
+        raise HTTPException(status_code=404, detail="ملف المعاينة غير موجود.")
+    return FileResponse(fpath, media_type="video/mp4")
 
 
 # PWA endpoints for offline installable localhost app
